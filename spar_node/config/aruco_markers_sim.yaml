@@ -1,0 +1,67 @@
+# ArUco Marker Simulation Configuration
+# Contains positions of 3 test markers for simulation
+# Coordinates are in world frame (meters) relative to map origin
+
+# Map reference:
+# - Map size: 8m x 8m (80x80 grid at 0.1m resolution)  
+# - Map origin: center at (0,0)
+# - Obstacle at: (3.0m, 3.0m)
+# - Flight pattern: ±1m around origin
+
+aruco_markers:
+  # Marker 1: Near the existing obstacle, but accessible
+  marker_12:
+    id: 12
+    position:
+      x: 2.5    # 2.5m from origin (near obstacle but accessible)
+      y: 2.8    # 2.8m from origin  
+      z: 0.0    # On ground level
+    orientation:
+      roll: 0.0
+      pitch: 0.0
+      yaw: 0.0
+    size: 0.2   # 20cm marker size
+    description: "Near obstacle area"
+
+  # Marker 2: In open area, easy detection
+  marker_25:
+    id: 25
+    position:
+      x: -1.5   # -1.5m from origin (open area)
+      y: 0.8    # 0.8m from origin
+      z: 0.0    # On ground level  
+    orientation:
+      roll: 0.0
+      pitch: 0.0
+      yaw: 45.0  # Rotated 45 degrees for variety
+    size: 0.2   # 20cm marker size
+    description: "Open area, easy detection"
+
+  # Marker 3: Corner position, challenging but reachable
+  marker_33:
+    id: 33
+    position:
+      x: 0.5    # 0.5m from origin
+      y: -2.2   # -2.2m from origin (near edge but safe)
+      z: 0.0    # On ground level
+    orientation:
+      roll: 0.0
+      pitch: 0.0
+      yaw: -30.0  # Rotated -30 degrees
+    size: 0.2   # 20cm marker size  
+    description: "Corner area, moderate difficulty"
+
+# Simulation parameters
+simulation:
+  detection_range: 3.0      # Maximum detection range in meters
+  detection_altitude: 4.0   # Maximum altitude for detection
+  noise_level: 0.02        # Position noise in meters
+  false_positive_rate: 0.01 # Probability of false detection
+  false_negative_rate: 0.05 # Probability of missed detection
+
+# Camera simulation parameters  
+camera_sim:
+  field_of_view: 60.0      # Camera FOV in degrees
+  resolution_width: 640    # Image width in pixels
+  resolution_height: 480   # Image height in pixels
+  detection_confidence: 0.8 # Base detection confidence

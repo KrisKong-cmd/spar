@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+import sys
+from math import *
+
+import rospy
+import actionlib
+from actionlib_msgs.msg import GoalStatus
+
+from geometry_msgs.msg import Point, PoseStamped
+from spar_msgs.msg import FlightMotionAction, FlightMotionGoal
+
+# Breadcrumb service
+from breadcrumb.srv import RequestPath, RequestPathRequest
+
+class Guidance():
+	def __init__(self, waypoints):
+		# Make sure we have a valid waypoint list
+		if not self.check_waypoints(waypoints):
+			raise RuntimeError("Invalid waypoint list input!")
+
+		# Internal state
+		self.waypoint_counter = 0                 # index of the next high-level waypoint
+		self.performing_roi = False               # ROI diversion flag
+		self.waypoints = waypoints                # high-level [x,y,z,yaw] waypoints
+		self.segment_queue = []                   # queue of micro waypoints [x,y,z,yaw] from Breadcrumb
+		self.current_location = Point()           # updated by ~pose
+
+		# Tuning
+		self.vel_linear = rospy.get_param("~vel_linear", 0.2)
+		self.vel_yaw    = rospy.get_param("~vel_yaw", 0.2)
+		self.accuracy_pos = rospy.get_param("~acc_pos", 0.1)
+		self.accuracy_yaw = rospy.get_param("~acc_yaw", 0.1)
+
+		# SPAR flight action
+		action_ns = rospy.get_param("~action_topic", "spar/flight")
+		self.spar_client = actionlib.SimpleActionClient(action_ns, FlightMotionAction)
+		rospy.loginfo("Waiting for SPAR flight action: %s", action_ns)
+		self.spar_client.wait_for_server()
+
+		# Breadcrumb path planning service
+		self.bc_srv_name = rospy.get_param("~breadcrumb_service", "/breadcrumb/request_path")
+		rospy.loginfo("Waiting for Breadcrumb service: %s", self.bc_srv_name)
+		rospy.wait_for_service(self.bc_srv_name)
+		self.bc_srv = rospy.ServiceProxy(self.bc_srv_name, RequestPath)
+
+		if not rospy.is_shutdown():
+			rospy.loginfo("Starting waypoint mission with Breadcrumb planning")
+
+			# Seed mission by sending the first high-level waypoint directly
+			# (often acts like a takeoff / initial move)
+			self.send_wp(self.waypoints[0])
+			self.waypoint_counter = 1
+
+			# Periodic check of flight status
+			self.timer = rospy.Timer(rospy.Duration(1.0/20.0), self.check_waypoint_status)
+
+			# Subscriptions
+			self.sub_pose = rospy.Subscriber("~pose", PoseStamped, self.callback_pose)
+			self.sub_roi  = rospy.Subscriber("~roi",  PoseStamped, self.callback_inspect_roi)
+
+			rospy.on_shutdown(lambda : self.shutdown())
+
+	# ---------- Setup & utilities ----------
+
+	def check_waypoints(self, wps):
+		if not isinstance(wps, list):
+			rospy.logwarn("Waypoints are not a list")
+			return False
+		if len(wps) < 1:
+			rospy.logwarn("Waypoints list is empty")
+			return False
+		for i, wp in enumerate(wps):
+			if not self.check_waypoint(wp):
+				rospy.logwarn("Waypoint %d did not pass check", i+1)
+				return False
+		return True
+
+	def check_waypoint(self, wp):
+		return isinstance(wp, list) and len(wp) == 4
+
+	def shutdown(self):
+		try:
+			self.sub_pose.unregister()
+			self.sub_roi.unregister()
+		except Exception:
+			pass
+		try:
+			self.spar_client.cancel_goal()
+		except Exception:
+			pass
+		rospy.loginfo("Guidance stopped")
+
+	def callback_pose(self, msg_in):
+		self.current_location = msg_in.pose.position
+
+	# ---------- ROI diversion ----------
+
+	def callback_inspect_roi(self, msg_in):
+		self.performing_roi = True
+		rospy.loginfo("Starting diversion to ROI...")
+		self.spar_client.cancel_goal()
+
+		# Diversion target and return point
+		dwp = [msg_in.pose.position.x, msg_in.pose.position.y, msg_in.pose.position.z, 0.0]
+		rwp = [self.current_location.x, self.current_location.y, self.current_location.z, 0.0]
+
+		self.send_wp(dwp)
+		self.spar_client.wait_for_result()
+		if self.spar_client.get_state() != GoalStatus.SUCCEEDED:
+			rospy.signal_shutdown("cancelled")
+			return
+
+		rospy.loginfo("Reached diversion ROI; inspecting...")
+		rospy.sleep(rospy.Duration(10))
+
+		rospy.loginfo("Returning to flight plan...")
+		self.send_wp(rwp)
+		self.spar_client.wait_for_result()
+		if self.spar_client.get_state() != GoalStatus.SUCCEEDED:
+			rospy.signal_shutdown("cancelled")
+			return
+
+		# Resume current high-level waypoint (counter-1 == last target)
+		rospy.loginfo("Resuming flight plan from waypoint %i!", self.waypoint_counter - 1)
+		self.send_wp(self.waypoints[self.waypoint_counter - 1])
+		self.performing_roi = False
+
+	# ---------- Flight command ----------
+
+	def send_wp(self, wp):
+		if not self.check_waypoint(wp):
+			raise RuntimeError("Invalid waypoint input!")
+
+		goal = FlightMotionGoal()
+		goal.motion = FlightMotionGoal.MOTION_GOTO
+		goal.position.x, goal.position.y, goal.position.z, goal.yaw = wp
+		goal.velocity_vertical   = self.vel_linear
+		goal.velocity_horizontal = self.vel_linear
+		goal.yawrate             = self.vel_yaw
+		goal.wait_for_convergence = True
+		goal.position_radius = self.accuracy_pos
+		goal.yaw_range       = self.accuracy_yaw
+
+		self.spar_client.send_goal(goal)
+		rospy.on_shutdown(lambda : self.spar_client.cancel_goal())
+
+	# ---------- Breadcrumb integration ----------
+
+	def plan_segment_with_breadcrumb(self, start_xyz, end_xyz):
+		"""
+		Call Breadcrumb to get a collision-free path between 3D points.
+		Returns a list of micro waypoints [x,y,z,yaw] (may be empty on failure).
+		Assumes RequestPath.srv has fields: start.x/y/z, end.x/y/z
+		and response contains path.poses[*].position.{x,y,z} (Pose[] or PoseStamped[] without .pose).
+		"""
+		try:
+			req = RequestPathRequest()
+			req.start.x, req.start.y, req.start.z = start_xyz
+			req.end.x,   req.end.y,   req.end.z   = end_xyz
+
+			res = self.bc_srv(req)
+		except rospy.ServiceException as e:
+			rospy.logerr("Breadcrumb service call failed: %s", e)
+			return []
+
+		if len(res.path.poses) == 0:
+			rospy.logwarn("Breadcrumb returned empty path")
+			return []
+
+		# Convert to our [x,y,z,yaw] queue. Use a constant yaw (face direction optional).
+		micro = []
+		for p in res.path.poses:
+			# Compatible with Pose[] *or* PoseStamped[] lacking .pose in this API
+			pos = getattr(p, "position", None) or getattr(getattr(p, "pose", None), "position", None)
+			if pos is None:
+				continue
+			micro.append([pos.x, pos.y, pos.z, 0.0])
+		return micro
+
+	# ---------- Main timer: advance along path/waypoints ----------
+
+	def check_waypoint_status(self, te):
+		if self.performing_roi:
+			return
+
+		state = self.spar_client.get_state()
+
+		if state == GoalStatus.SUCCEEDED:
+			rospy.loginfo("Reached segment target")
+
+			# If we have a queued Breadcrumb micro-path, continue along it
+			if len(self.segment_queue) > 0:
+				next_micro = self.segment_queue.pop(0)
+				self.send_wp(next_micro)
+				return
+
+			# Else, plan path to the next high-level waypoint (if any)
+			if self.waypoint_counter < len(self.waypoints):
+				# Plan from *current* position to the next high-level waypoint
+				next_wp = self.waypoints[self.waypoint_counter]
+				start_xyz = (self.current_location.x, self.current_location.y, self.current_location.z)
+				end_xyz   = (next_wp[0], next_wp[1], next_wp[2])
+
+				rospy.loginfo("Planning Breadcrumb path to waypoint %d...", self.waypoint_counter + 1)
+				path = self.plan_segment_with_breadcrumb(start_xyz, end_xyz)
+
+				# If Breadcrumb returns a path, queue it; otherwise fall back to direct goto
+				if len(path) > 0:
+					self.segment_queue = path
+					# Push the very first micro target
+					self.send_wp(self.segment_queue.pop(0))
+				else:
+					rospy.logwarn("Falling back to direct goto (no Breadcrumb path)")
+					self.send_wp(next_wp)
+
+				# We are now working towards waypoint_counter
+				self.waypoint_counter += 1
+				rospy.loginfo("Advancing to waypoint %d/%d",
+				              self.waypoint_counter, len(self.waypoints))
+			else:
+				rospy.loginfo("Mission complete!")
+				rospy.signal_shutdown("complete")
+
+		elif state in (GoalStatus.PREEMPTED, GoalStatus.ABORTED, GoalStatus.REJECTED):
+			rospy.logerr("Mission cancelled/failed (state %d)", state)
+			rospy.signal_shutdown("cancelled")
+
+def main(args):
+	rospy.init_node('guidance')
+
+	# [X, Y, Z, Yaw] (Yaw used for final holds; Breadcrumb micro-steps use yaw=0.0 here)
+	wps = [
+		[ 0.0,  0.0, 2.0, 0.0],
+		[ 2.5,  4.0, 2.0, 0.0],
+		[ 2.5, -4.0, 2.0, 0.0],
+		[ 0.5, -4.0, 2.0, 0.0],
+		[ 0.5,  4.0, 2.0, 0.0],
+		[-1.5,  4.0, 2.0, 0.0],
+		[-1.5, -4.0, 2.0, 0.0],
+		[-2.5, -4.0, 2.0, 0.0],
+		[-2.5,  4.0, 2.0, 0.0],
+		[ 0.0,  0.0, 1.0, 0.0],
+	]
+
+	guide = Guidance(wps)
+	rospy.spin()
+
+if __name__ == '__main__':
+	try:
+		main(sys.argv)
+	except rospy.ROSInterruptException:
+		pass

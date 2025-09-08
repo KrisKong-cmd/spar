@@ -1,0 +1,570 @@
+#!/usr/bin/env python3
+
+import sys
+from math import *
+
+import rospy
+import actionlib
+from actionlib_msgs.msg import GoalStatus
+
+from geometry_msgs.msg import Point, PoseStamped
+from std_msgs.msg import String
+
+from nav_msgs.msg import Path
+
+from spar_msgs.msg import FlightMotionAction, FlightMotionGoal
+
+# Libraries for interfacing with Breadcrumb
+from breadcrumb.srv import RequestPath
+from breadcrumb.srv import RequestPathRequest
+
+
+class Guidance():
+	def __init__(self, waypoints):
+		# Make sure we have a valid waypoint list
+		
+		# Set our Boundary Values, default to X<3, Y<2, Z<2
+		self.safeRangeX = rospy.get_param("~safeRangeX", 3.6)
+		self.safeRangeY = rospy.get_param("~safeRangeY", 2.4)
+		self.safeRangeZ = rospy.get_param("~safeRangeZ", 2.5)
+		
+		if not self.check_waypoints(waypoints):
+			raise ArgumentError("Invalid waypoint list input!")
+
+		# Internal counter to see what waypoint were are up to
+		self.waypoint_counter = 0
+
+		# Set a flag to indicate that we are doing a specific inspection
+		# and that we are not following our waypoint list
+		# This will stop our "waypoint is reached" callback from firing
+		# during the roi diversion and taking over our flight!
+		self.performing_roi = False
+
+		# ROI detection tracking - track which targets have been handled
+		self.fire_roi_handled = False
+		self.smoke_roi_handled = False
+		self.human_roi_handled = False
+		self.bag_roi_handled = False
+		
+		# Track if payloads have been dropped
+		self.payload1_dropped = False
+		self.payload2_dropped = False
+		
+		# Store current waypoint being executed
+		self.current_target_waypoint = None
+
+		# Save the input waypoints
+		self.waypoints = waypoints
+		
+		#Display the full path
+		self.display_path(waypoints,"/guidance/fullpath")
+
+		# Make some space to record down our current location
+		self.current_location = Point()
+		self.current_yaw = 0.0  # Track current yaw
+		
+		# Set our linear and rotational velocities for the flight
+		self.vel_linear = rospy.get_param("~vel_linear", 0.3)
+		self.vel_yaw = rospy.get_param("~vel_yaw", 0.2)
+		self.velocity_vertical = rospy.get_param("~speed", 1.0)
+		# Set our position and yaw waypoint accuracies
+		self.accuracy_pos = rospy.get_param("~acc_pos", 0.2)
+		self.accuracy_yaw = rospy.get_param("~acc_yaw", 0.2)
+		
+		#Get survey altitude
+		self.surveyAltitude = rospy.get_param("~surveyAlt",2)
+
+		# Create our action client
+		action_ns = rospy.get_param("~action_topic", 'spar/flight')
+		self.spar_client = actionlib.SimpleActionClient(action_ns, FlightMotionAction)
+		rospy.loginfo("Waiting for spar...")
+		self.spar_client.wait_for_server()
+		
+		# Wait to connect with Breadcrumb
+		rospy.wait_for_service('/breadcrumb/request_path')
+		self.srvc_bc = rospy.ServiceProxy('/breadcrumb/request_path', RequestPath)
+		rospy.loginfo("breadcrumb running")
+
+		# Publisher for payload drop commands
+		self.pub_payload_fire = rospy.Publisher('/payload/drop/fire', String, queue_size=1)
+		self.pub_payload_smoke = rospy.Publisher('/payload/drop/smoke', String, queue_size=1)
+
+		if not rospy.is_shutdown():
+			# Good to go, start mission
+			rospy.loginfo("Starting waypoint mission")
+
+			# Setup first waypoint segment
+			rospy.loginfo("Doing first waypoint / maybe takeoff")
+			self.send_wp(self.waypoints[0])
+			self.waypoint_counter += 1
+			self.current_target_waypoint = self.waypoints[0] if len(self.waypoints) > 0 else None
+			
+			# Initialisation Breadcrumb waypoints
+			self.breadcrumbWPSnextIndex = 0
+			self.breadcrumbMode = False
+			self.breadcrumbWPS = []
+
+			# Setup a timer to check if our waypoint has completed at 20Hz
+			self.timer = rospy.Timer( rospy.Duration(1.0/20.0), self.check_waypoint_status )
+			
+			# Callback to save "current location" such that we can perform and return
+			# from a diversion to the correct location
+			self.sub_pose = rospy.Subscriber("~pose", PoseStamped, self.callback_pose)
+			
+			# Subscriber to catch "ROI" diversion commands
+			self.sub_roi = rospy.Subscriber("~roi", PoseStamped, self.callback_inspect_roi)
+
+			# Class-specific ROI detection subscribers
+			self.sub_fire_roi = rospy.Subscriber("/yolo_detection/roi/fire", PoseStamped, self.callback_fire_roi)
+			self.sub_smoke_roi = rospy.Subscriber("/yolo_detection/roi/smoke", PoseStamped, self.callback_smoke_roi)
+			self.sub_human_roi = rospy.Subscriber("/yolo_detection/roi/human", PoseStamped, self.callback_human_roi)
+			self.sub_bag_roi = rospy.Subscriber("/yolo_detection/roi/bag", PoseStamped, self.callback_bag_roi)
+
+			# If shutdown is issued (eg. CTRL+C), cancel current
+	 		# mission before rospy is shutdown.
+			rospy.loginfo("Running callbacks while not shutdown")
+			rospy.on_shutdown( lambda : self.shutdown() )
+
+	def callback_fire_roi(self, msg_in):
+		"""Handle fire detection - drop payload 1"""
+		if not self.fire_roi_handled and not self.performing_roi:
+			self.fire_roi_handled = True
+			rospy.loginfo("Fire detected! Diverting to fire location...")
+			self.perform_roi_with_payload(msg_in, "fire", 1)
+
+	def callback_smoke_roi(self, msg_in):
+		"""Handle smoke detection - drop payload 2"""
+		if not self.smoke_roi_handled and not self.performing_roi:
+			self.smoke_roi_handled = True
+			rospy.loginfo("Smoke detected! Diverting to smoke location...")
+			self.perform_roi_with_payload(msg_in, "smoke", 2)
+	
+	def callback_human_roi(self, msg_in):
+		"""Handle human detection - just observe, no payload"""
+		if not self.human_roi_handled and not self.performing_roi:
+			self.human_roi_handled = True
+			rospy.loginfo("Human detected! Observing location...")
+			self.callback_inspect_roi(msg_in)
+	
+	def callback_bag_roi(self, msg_in):
+		"""Handle bag detection - just observe, no payload"""
+		if not self.bag_roi_handled and not self.performing_roi:
+			self.bag_roi_handled = True
+			rospy.loginfo("Bag detected! Observing location...")
+			self.callback_inspect_roi(msg_in)
+
+	def perform_roi_with_payload(self, msg_in, target_type, payload_number):
+		"""Perform ROI inspection with payload drop"""
+		# Set our flag that we are performing the diversion
+		self.performing_roi = True
+
+		rospy.loginfo(f"Starting diversion to {target_type} ROI with payload {payload_number}...")
+		
+		# Cancel the current goal (if there is one)
+		self.spar_client.cancel_goal()
+		
+		# Record our current location so we can return to continue the path
+		return_location = self.current_location
+		return_yaw = self.current_yaw
+		
+		# Give the drone a moment to stabilize
+		rospy.sleep(1.0)
+
+		# Set the "diversion waypoint" at hover altitude (0.5m above target)
+		dwp = [msg_in.pose.position.x, msg_in.pose.position.y, 0.5, 0.0]
+
+		# Go to the target
+		rospy.loginfo(f"Flying to {target_type} location...")
+		self.send_wp(dwp)
+		self.spar_client.wait_for_result()
+		if self.spar_client.get_state() != GoalStatus.SUCCEEDED:
+			rospy.logwarn(f"Failed to reach {target_type} location")
+			self.performing_roi = False
+			return
+
+		rospy.loginfo(f"Reached {target_type} ROI! Hovering and dropping payload...")
+		
+		# Hover for 3 seconds to stabilize
+		rospy.sleep(3.0)
+		
+		# Send payload drop command
+		drop_msg = String()
+		drop_msg.data = f"drop_{target_type}"
+		
+		if payload_number == 1:
+			self.pub_payload_fire.publish(drop_msg)
+			self.payload1_dropped = True
+			rospy.loginfo("Commanded payload 1 drop for fire")
+		elif payload_number == 2:
+			self.pub_payload_smoke.publish(drop_msg)
+			self.payload2_dropped = True
+			rospy.loginfo("Commanded payload 2 drop for smoke")
+		
+		# Wait for payload drop to complete (servo movement + drop time)
+		rospy.sleep(5.0)
+		
+		rospy.loginfo(f"Payload {payload_number} dropped! Returning to flight path...")
+
+		# Return directly to the next waypoint instead of the return location
+		# This avoids the unwanted return to origin behavior
+		if self.breadcrumbMode and self.breadcrumbWPSnextIndex < len(self.breadcrumbWPS):
+			# Continue with breadcrumb waypoints
+			rospy.loginfo(f"Resuming breadcrumb path at waypoint {self.breadcrumbWPSnextIndex}")
+			self.send_wp(self.breadcrumbWPS[self.breadcrumbWPSnextIndex])
+		elif self.waypoint_counter < len(self.waypoints):
+			# Continue with normal waypoints
+			rospy.loginfo(f"Resuming flight plan at waypoint {self.waypoint_counter}")
+			self.send_wp(self.waypoints[self.waypoint_counter])
+		else:
+			# Mission might be complete, return to last position
+			rwp = [return_location.x, return_location.y, return_location.z, return_yaw]
+			self.send_wp(rwp)
+		
+		# Unset our flag that we are performing a diversion
+		self.performing_roi = False
+
+	def takeoff(self, height=None, speed=None): 
+		if height is None:
+			height = self.surveyAltitude
+		if speed is None:
+			speed = self.velocity_vertical
+			
+		goal = FlightMotionGoal()
+		goal.motion = FlightMotionGoal.MOTION_TAKEOFF
+		goal.position.z = height
+		goal.velocity_vertical = speed
+		goal.wait_for_convergence = True
+		goal.position_radius = self.accuracy_pos
+		goal.yaw_range = self.accuracy_yaw
+		rospy.loginfo("Taking off to %.2f m (vz %.2f m/s)" % (height, speed))
+		self.spar_client.send_goal(goal)
+		rospy.on_shutdown(lambda : self.spar_client.cancel_goal())
+		self.spar_client.wait_for_result()
+		state = self.spar_client.get_state()
+		if state == GoalStatus.SUCCEEDED:
+			rospy.loginfo("Takeoff complete.")
+			return True
+		else:
+			rospy.logwarn("Takeoff did not succeed (state %d).", state)
+			return False
+
+	# This function will check if a list of waypoints is in the format we expect
+	def check_waypoints(self, wps):
+		# Make sure waypoints are a list
+		if not isinstance(wps, list):
+			rospy.logwarn("Waypoints are not list")
+			return False
+
+		# Make sure we have at least one waypoint
+		if len(wps) < 1:
+			rospy.logwarn("Waypoints list is empty")
+			return False
+
+		# Check each of our waypoints
+		for i in range(len(wps)):
+			if not self.check_waypoint(wps[i]):
+				rospy.logwarn("Waypoint %i did not pass check" % (i + 1))
+				return False
+
+		# If we haven't returned false yet, then waypoints look good!
+		return True
+
+
+	# This function will check if a waypoint is in the format we expect
+	def check_waypoint(self, wp):
+		# Make sure each waypoint is a list
+		if not isinstance(wp, list):
+			rospy.logwarn("Waypoint is not a list of coordinates")
+			return False
+
+		# Make sure each waypoint has 4 values
+		if len(wp) != 4:
+			rospy.logwarn("Waypoint has an invalid length (must be X/Y/Z/Yaw)")
+			return False
+
+		# Check if the waypoint is inside the net
+		if abs(wp[0]) > self.safeRangeX or abs(wp[1]) > self.safeRangeY or (wp[2]) > self.safeRangeZ:
+			rospy.logwarn("Waypoint has an invalid size for O134 (must be -{}<X<{}/-{}<Y<{}/Z<{}/Yaw)".format(self.safeRangeX,self.safeRangeX,self.safeRangeY,self.safeRangeY,self.safeRangeZ))
+			return False		
+		
+		# If we haven't returned false yet, then waypoint looks valid!
+		return True
+
+
+	# This function will make sure we shut down the node as safely as possible
+	def shutdown(self):
+		# Unregister anything that needs it here
+		rospy.loginfo("Unregistering topics and shuting down")
+		self.sub_pose.unregister()
+		self.sub_roi.unregister()
+		self.sub_fire_roi.unregister()
+		self.sub_smoke_roi.unregister()
+		self.sub_human_roi.unregister()
+		self.sub_bag_roi.unregister()
+		self.spar_client.cancel_goal()
+
+		rospy.loginfo("Guidance stopped")
+
+
+	# This function will check receive the current pose of the UAV constantly
+	def callback_pose(self, msg_in):
+		# Store the current position at all times so it can be accessed later
+		self.current_location = msg_in.pose.position
+		# Extract yaw from quaternion (simplified - assumes mostly level flight)
+		self.current_yaw = 2.0 * atan2(msg_in.pose.orientation.z, msg_in.pose.orientation.w)
+
+
+	# This function will fire whenever a ROI pose message is sent (generic ROI)
+	def callback_inspect_roi(self, msg_in):
+		# Check if we're already handling an ROI
+		if self.performing_roi:
+			rospy.loginfo("Already performing ROI, ignoring new request")
+			return
+			
+		# Set our flag that we are performing the diversion
+		self.performing_roi = True
+
+		rospy.loginfo("Starting diversion to ROI...")
+		# Cancel the current goal (if there is one)
+		self.spar_client.cancel_goal()
+		
+		# Record our current location
+		return_location = self.current_location
+		return_yaw = self.current_yaw
+
+		# Give drone a moment to stabilize
+		rospy.sleep(1.0)
+
+		# Set the "diversion waypoint" (at 0.5m altitude)
+		dwp = [msg_in.pose.position.x, msg_in.pose.position.y, 0.5, 0.0]
+
+		self.send_wp(dwp)
+		self.spar_client.wait_for_result()
+		if self.spar_client.get_state() != GoalStatus.SUCCEEDED:
+			# Something went wrong, cancel out of guidance!
+			rospy.signal_shutdown("cancelled")
+			return
+
+		rospy.loginfo("Reached diversion ROI!")
+		# Observe for 10 seconds
+		rospy.sleep(rospy.Duration(10))
+
+		rospy.loginfo("Returning to flight plan...")
+
+		# Return directly to the next waypoint instead of return location
+		if self.breadcrumbMode and self.breadcrumbWPSnextIndex < len(self.breadcrumbWPS):
+			rospy.loginfo(f"Resuming breadcrumb path at waypoint {self.breadcrumbWPSnextIndex}")
+			self.send_wp(self.breadcrumbWPS[self.breadcrumbWPSnextIndex])
+		elif self.waypoint_counter < len(self.waypoints):
+			rospy.loginfo(f"Resuming flight plan at waypoint {self.waypoint_counter}")
+			self.send_wp(self.waypoints[self.waypoint_counter])
+		else:
+			# Return to last position if no more waypoints
+			rwp = [return_location.x, return_location.y, return_location.z, return_yaw]
+			self.send_wp(rwp)
+		
+		# Unset our flag
+		self.performing_roi = False
+
+
+	# This function is for convinience to simply send out a new waypoint
+	def send_wp(self, wp):
+		# Make sure the waypoint is valid before continuing
+		if not self.check_waypoint(wp):
+			rospy.logwarn("Invalid waypoint skipped")
+			return False
+
+		# Store current target waypoint
+		self.current_target_waypoint = wp
+
+		# Build the flight goal
+		goal = FlightMotionGoal()
+		goal.motion = FlightMotionGoal.MOTION_GOTO
+		goal.position.x = wp[0]
+		goal.position.y = wp[1]
+		goal.position.z = wp[2]
+		goal.yaw = wp[3]
+		goal.velocity_vertical = self.vel_linear
+		goal.velocity_horizontal = self.vel_linear
+		goal.yawrate = self.vel_yaw
+		goal.wait_for_convergence = True
+		goal.position_radius = self.accuracy_pos
+		goal.yaw_range = self.accuracy_yaw
+
+		# For this function, we don't wait in the loop.
+		# Instead we just send the waypoint and check up on it later
+		# This checking is either with the "self.timer" for waypoints
+		# or with direct calls during the ROI diversion
+		self.spar_client.send_goal(goal)
+		 # If shutdown is issued, cancel current mission before rospy is shutdown
+		rospy.on_shutdown(lambda : self.spar_client.cancel_goal())
+
+	# This function will fire whenever we recieve a timer event (te) from rospy.Timer()
+	# The main purpose is to check if a waypoint has been reached,
+	# and if so, send out the next waypoint to continue the mission
+	def check_waypoint_status(self, te):
+		# If we're performing the ROI diversion, then don't do
+		# anything here, as this is handled in that function
+		if not self.performing_roi:
+			# If the last segment has succeeded.
+			# For more complex tasks, it might be necessary to also
+			# check if you are in waypoint or diversion mode here.
+			# Hint: really, we should check for other status states
+			#		(such as aborted), as there are some states
+			#		where we won't recover from, and should just exit
+			if self.spar_client.get_state() == GoalStatus.SUCCEEDED:
+				rospy.loginfo("Reached waypoint %i!" % (self.waypoint_counter))
+				   
+				# Check if all critical payloads have been dropped
+				if self.payload1_dropped and self.payload2_dropped:
+					rospy.loginfo("Both payloads dropped, completing mission early")
+					# Optional: continue to finish survey or end mission
+					# rospy.signal_shutdown("payloads_delivered")
+					# return
+				
+				if self.waypoint_counter < (len(self.waypoints)):
+				
+					if not self.breadcrumbMode:
+						# Set up a path request for breadcrumb
+						req = RequestPathRequest()
+						req.start.x = self.waypoints[self.waypoint_counter-1][0] # Get x
+						req.start.y = self.waypoints[self.waypoint_counter-1][1] # Get Y
+						req.start.z = self.waypoints[self.waypoint_counter-1][2] # Get Z
+						req.end.x = self.waypoints[self.waypoint_counter][0] # Get next X
+						req.end.y = self.waypoints[self.waypoint_counter][1] # Get next Y
+						req.end.z = self.waypoints[self.waypoint_counter][2] # Get next Z
+
+						res = self.srvc_bc(req)
+						print(res)
+						
+				
+						# Breadcrumb will return a vector of poses if a solution was found
+						# If no solution was found (i.e. no solution, or request bad
+						# start/end), then breadcrumb returns and empty vector
+						# XXX: You could also use res.path_sparse (see breadcrumb docs)
+						breadcrumbWPS = []
+						if len(res.path.poses) > 0:
+							# Print the path to the screen
+							rospy.loginfo("Segment {}-1 to {}:".format(self.waypoint_counter, self.waypoint_counter))
+							rospy.loginfo("[%0.2f;%0.2f;%0.2f] => [%0.2f;%0.2f;%0.2f]",
+								req.start.x,req.start.y,req.start.z,
+								req.end.x,req.end.y,req.end.z)
+
+						# Loop through the solution returned from breadcrumb
+							for i in range(len(res.path.poses)):
+								rospy.loginfo("	[%0.2f;%0.2f;%0.2f]",
+										 	res.path.poses[i].position.x,
+										 	res.path.poses[i].position.y,
+										 	res.path.poses[i].position.z)
+								breadcrumbWPS.append([res.path.poses[i].position.x, res.path.poses[i].position.y, res.path.poses[i].position.z, 0.0])
+
+							# Call display_path only if waypoint_counter is less than the length of waypoints
+							self.breadcrumbWPS = breadcrumbWPS
+							self.display_path(breadcrumbWPS, "/guidance/pathBreadcrumb")
+							self.breadcrumbMode = True
+							self.breadcrumbWPSnextIndex = 0
+							self.send_wp(self.breadcrumbWPS[self.breadcrumbWPSnextIndex])
+							self.breadcrumbWPSnextIndex += 1
+						
+						else:
+							rospy.logerr("Breadcrumb solution not found, using direct path")
+							# If breadcrumb fails, go direct to next waypoint
+							self.send_wp(self.waypoints[self.waypoint_counter])
+							self.waypoint_counter += 1
+							
+					else: 		 
+						if self.breadcrumbWPSnextIndex < (len(self.breadcrumbWPS)):		   
+							# we got here a breadcrumb path, we should execute down here:
+							self.send_wp(self.breadcrumbWPS[self.breadcrumbWPSnextIndex])
+							# Increment our waypoint counter
+							self.breadcrumbWPSnextIndex += 1
+						else:
+							# if we finish with the breadcrumb waypoints continue with normal waypoints
+							self.waypoint_counter += 1
+							self.breadcrumbMode = False
+				else:
+					# Else the mission is over, shutdown and quit the node
+					rospy.loginfo("Mission complete!")
+					rospy.loginfo(f"Payload status - P1 dropped: {self.payload1_dropped}, P2 dropped: {self.payload2_dropped}")
+					rospy.signal_shutdown("complete")
+			elif (self.spar_client.get_state() == GoalStatus.PREEMPTED) or (self.spar_client.get_state() == GoalStatus.ABORTED) or (self.spar_client.get_state() == GoalStatus.REJECTED):
+				rospy.loginfo("Mission cancelled!")
+				rospy.signal_shutdown("cancelled")
+
+	# Display a Path
+	def display_path(self, wps, name):
+		rospy.loginfo("Displaying path...")
+		pub_path = rospy.Publisher(name, Path, queue_size=10, latch=True)
+		msg = Path()
+		msg.header.frame_id = "/map"
+		msg.header.stamp = rospy.Time.now()
+	
+		for wp in wps:
+			pose = PoseStamped()
+			pose.pose.position.x = wp[0]
+			pose.pose.position.y = wp[1]
+			pose.pose.position.z = wp[2]
+			
+			pose.pose.orientation.w = 1.0
+			pose.pose.orientation.x = 0.0
+			pose.pose.orientation.y = 0.0
+			pose.pose.orientation.z = 0.0
+		
+			msg.poses.append(pose)
+		rospy.loginfo("Publishing path...")
+		pub_path.publish(msg)
+
+
+def main(args):
+	# Initialise ROS
+	rospy.init_node('guidance')
+	surveyAltitude = rospy.get_param("~surveyAlt", 2)
+
+	# List of waypoints
+	# [X, Y, Z, Yaw]
+	wpsR1 = [[ 0, 0, surveyAltitude, 0.0],
+			[ 3.5, 2.0, surveyAltitude, 0.0],
+			[ -3.5, 2.0, surveyAltitude, 0.0],
+			[ -3.5, 1.0, surveyAltitude, 0.0],
+			[ 3.5, 1.0, surveyAltitude, 0.0],
+			[ 3.5, 0, surveyAltitude, 0.0],
+			[ -3.5, 0, surveyAltitude, 0.0],
+			[ -3.5, -1.0, surveyAltitude, 0.0],
+			[ 3.5, -1.0, surveyAltitude, 0.0],
+			[ 3.5, -2.0, surveyAltitude, 0.0],
+			[ -3.5, -2.0, surveyAltitude, 0.0],
+	]
+
+	   
+	wpsR2 = [[ 0, 0, surveyAltitude*2, 0.0],
+			[ 3.5, 2.0, surveyAltitude*2, 0.0],
+			[ -3.5, 2.0, surveyAltitude*2, 0.0],
+			[ -3.5, 1.0, surveyAltitude*2, 0.0],
+			[ 3.5, 1.0, surveyAltitude*2, 0.0],
+			[ 3.5, 0, surveyAltitude*2, 0.0],
+			[ -3.5, 0, surveyAltitude*2, 0.0],
+			[ -3.5, -1.0, surveyAltitude*2, 0.0],
+			[ 3.5, -1.0, surveyAltitude*2, 0.0],
+			[ 3.5, -2.0, surveyAltitude*2, 0.0],
+			[ -3.5, -2.0, surveyAltitude*2, 0.0],
+	]
+		   
+	if surveyAltitude > 2:
+		wps = wpsR2
+	else:
+		wps = wpsR1
+
+	# Create our guidance class option
+	guide = Guidance(wps)
+
+	# Spin!
+	rospy.spin()
+
+
+if __name__ == '__main__':
+	try:
+		main(sys.argv)
+	except rospy.ROSInterruptException:
+		pass
+
+	print('Node Closed')

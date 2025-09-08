@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+import rospy
+from breadcrumb.srv import RequestPath, RequestPathRequest
+from nav_msgs.msg import Path
+
+def request_segment(srv, start, end, frame="map"):
+    req = RequestPathRequest()
+    # Fill start
+    req.start.header.stamp = rospy.Time.now()
+    req.start.header.frame_id = frame
+    req.start.point.x, req.start.point.y, req.start.point.z = start
+    # Fill end
+    req.end.header.stamp = rospy.Time.now()
+    req.end.header.frame_id = frame
+    req.end.point.x, req.end.point.y, req.end.point.z = end
+    return srv(req)
+
+if __name__ == "__main__":
+    rospy.init_node("path_planner", anonymous=False)
+
+    # Waypoints (X, Y, Z, Yaw) – yaw is unused by path service here
+    wps = [
+        (-1.0, -1.0, 0.0, 0.0),
+        ( 1.5, -1.0, 0.0, 0.0),
+        ( 1.5,  1.5, 0.0, 0.0),
+    ]
+
+    rospy.loginfo("Waiting for /breadcrumb/request_path ...")
+    rospy.wait_for_service("/breadcrumb/request_path")
+    get_path = rospy.ServiceProxy("/breadcrumb/request_path", RequestPath)
+
+    # Optional publisher so you can see the stitched path in RViz
+    path_pub = rospy.Publisher("planned_path", Path, queue_size=1)
+
+    for seg_idx in range(len(wps) - 1):
+        start = wps[seg_idx][:3]
+        end   = wps[seg_idx + 1][:3]
+        try:
+            res = request_segment(get_path, start, end, frame="map")
+        except rospy.ServiceException as e:
+            rospy.logerr("Service call failed on segment %d: %s", seg_idx + 1, e)
+            break
+
+        if len(res.path.poses) == 0:
+            rospy.logerr("No solution for segment %d: [%0.2f,%0.2f,%0.2f] -> [%0.2f,%0.2f,%0.2f]",
+                         seg_idx + 1, *start, *end)
+            break
+
+        rospy.loginfo("Segment %d: [%0.2f;%0.2f;%0.2f] => [%0.2f;%0.2f;%0.2f]",
+                      seg_idx + 1, *start, *end)
+
+        # Print points and publish for RViz
+        path_msg = res.path
+        for j in range(len(path_msg.poses)):
+            p = path_msg.poses[j].pose.position  # note the .pose.position
+            rospy.loginfo("    [%0.2f;%0.2f;%0.2f]", p.x, p.y, p.z)
+
+        path_msg.header.stamp = rospy.Time.now()
+        path_pub.publish(path_msg)
+
+    rospy.loginfo("Done.")

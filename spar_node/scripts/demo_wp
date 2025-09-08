@@ -12,7 +12,7 @@ from actionlib_msgs.msg import GoalStatus
 from spar_msgs.msg import FlightMotionAction, FlightMotionGoal
 
 def send_wp(spar_client, x, y, z, yaw):
-	speed = rospy.get_param("~speed", 1.0)
+	speed = rospy.get_param("~speed", 1)
 	accuracy = rospy.get_param("~accuracy", 0.1)
 
 	goal = FlightMotionGoal()
@@ -39,18 +39,19 @@ def send_wp(spar_client, x, y, z, yaw):
 
 	# Output some feedback for our motion
 	return spar_client.get_state() == GoalStatus.SUCCEEDED
+	
 
 def send_wps(spar_client):
 	success = True
 
 	# List of waypoints
 	# [X, Y, Z, Yaw]
-	wps = [[ 0.0, 0.0, 1.0, 0.0],
-		   [ 1.0, 1.0, 1.0, 0.0],
-		   [-1.0, 1.0, 1.0, 0.0],
-		   [-1.0,-1.0, 1.0, 0.0],
-		   [ 1.0,-1.0, 1.0, 0.0],
-		   [ 0.0, 0.0, 1.0, 0.0]]
+	wps = [[ 1.0, 0.0, 1.0, 0.0],
+		   [ 0.5, -0.87, 1.0, 0.0],
+		   [-0.5, -0.87, 1.0, 0.0],
+		   [-1.0,0.0, 1.0, 0.0],
+		   [ -0.5,0.87, 1.0, 0.0],
+		   [ 0.5, 0.87, 1.0, 0.0]]
 
 	# Loop through each waypoint in our list
 	i = 0

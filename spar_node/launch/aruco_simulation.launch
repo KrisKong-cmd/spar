@@ -1,0 +1,142 @@
+<?xml version="1.0"?>
+<launch>
+    <!-- ArUco Waypoint Search Simulation Launch File -->
+    
+    <!-- Simulation Parameters -->
+    <arg name="survey_altitude" default="2.0" doc="Altitude for search mission in meters"/>
+    <arg name="waypoint_script" default="demo_wp_roi" doc="Script name to load waypoints from"/>
+    <arg name="use_rviz" default="true" doc="Launch RViz for visualization"/>
+    <arg name="use_rqt" default="false" doc="Launch rqt for debugging"/>
+    
+    <!-- Map and Environment Setup -->
+    <arg name="frame_id" default="map" doc="Base coordinate frame"/>
+    <arg name="map_config" default="$(find qutas_lab_450)/launch/map_layout.yaml" doc="Map configuration file"/>
+    <arg name="aruco_config" default="$(find spar_node)/config/aruco_markers_sim.yaml" doc="ArUco marker configuration"/>
+    
+    <!-- Flight Controller Simulation (Mock SPAR) -->
+    <node name="mock_spar_server" pkg="spar_node" type="mock_spar_server.py" output="screen" required="false">
+        <param name="survey_altitude" value="$(arg survey_altitude)"/>
+        <param name="frame_id" value="$(arg frame_id)"/>
+    </node>
+    
+    <!-- Static Transform Publishers -->
+    <!-- World to Map transform -->
+    <node pkg="tf2_ros" type="static_transform_publisher" name="world_to_map"
+          args="0 0 0 0 0 0 world $(arg frame_id)" />
+    
+    <!-- Map to Odom transform -->
+    <node pkg="tf2_ros" type="static_transform_publisher" name="map_to_odom" 
+          args="0 0 0 0 0 0 $(arg frame_id) odom" />
+    
+    <!-- Base link transform (simulated drone position) -->
+    <node pkg="tf2_ros" type="static_transform_publisher" name="odom_to_base_link"
+          args="0 0 $(arg survey_altitude) 0 0 0 odom base_link" />
+    
+    <!-- Camera transform (offset from base_link) -->
+    <node pkg="tf2_ros" type="static_transform_publisher" name="base_link_to_camera"
+          args="0.10 0.02 -0.05 0 0 0 base_link camera" />
+    
+    <!-- Map Environment -->
+    <!-- Occupancy Grid Publisher -->
+    <node pkg="qutas_lab_450" type="area_map_node" name="area_map" output="screen">
+        <param name="frame_id" value="$(arg frame_id)" type="str" />
+        <rosparam file="$(arg map_config)" command="load"/>
+        <remap from="~/grid" to="/grid"/>
+    </node>
+    
+    <!-- Grid Visualization -->
+    <node pkg="qutas_lab_450" type="area_viz_node" name="area_viz" output="screen">
+        <param name="topic_grid" value="/grid" type="str" />
+        <param name="topic_markers" value="area_markers" type="str" />
+        <param name="marker/namespace" value="area_viz" type="str" />
+        <param name="marker/height" value="2.0" type="double" />
+        <param name="marker/color/alpha" value="0.7" type="double" />
+        <param name="marker/color/red" value="0.8" type="double" />
+        <param name="marker/color/green" value="0.3" type="double" />
+        <param name="marker/color/blue" value="0.3" type="double" />
+    </node>
+    
+    <!-- ArUco Marker Visualization -->
+    <node name="aruco_marker_visualizer" pkg="spar_node" type="aruco_marker_visualizer.py" output="screen">
+        <param name="config_file" value="$(arg aruco_config)"/>
+        <param name="frame_id" value="$(arg frame_id)"/>
+        <param name="publish_rate" value="2.0"/>
+    </node>
+    
+    <!-- ArUco Camera Simulation -->
+    <node name="aruco_camera_simulator" pkg="spar_node" type="aruco_camera_simulator.py" output="screen">
+        <param name="config_file" value="$(arg aruco_config)"/>
+        <param name="frame_id" value="camera"/>
+        <param name="publish_rate" value="10.0"/>
+    </node>
+    
+    <!-- Mock Pose Publisher (simulates MAVROS pose) -->
+    <node name="mock_pose_publisher" pkg="spar_node" type="mock_pose_publisher.py" output="screen">
+        <param name="frame_id" value="$(arg frame_id)"/>
+        <param name="publish_rate" value="20.0"/>
+        <remap from="~pose" to="/mavros/local_position/pose"/>
+    </node>
+    
+    <!-- ArUco Search and Landing System -->
+    <node name="aruco_waypoint_search_and_land_node" 
+          pkg="spar_node" 
+          type="aruco_waypoint_search_and_land.py" 
+          output="screen"
+          required="false"
+          launch-prefix="bash -c 'sleep 3; $0 $@' ">
+        
+        <!-- Mission Parameters -->
+        <param name="survey_altitude" value="$(arg survey_altitude)"/>
+        <param name="waypoint_script" value="$(arg waypoint_script)"/>
+        
+        <!-- Flight Parameters -->
+        <param name="vel_linear" value="0.5"/>
+        <param name="vel_yaw" value="0.3"/>
+        <param name="acc_pos" value="0.2"/>
+        <param name="acc_yaw" value="0.15"/>
+        
+        <!-- Safety Parameters (Larger for simulation) -->
+        <param name="safeRangeX" value="10"/>
+        <param name="safeRangeY" value="10"/>
+        <param name="safeRangeZ" value="5"/>
+        
+        <!-- Action Topic -->
+        <param name="action_topic" value="spar/flight"/>
+        
+        <!-- Topic Remapping -->
+        <remap from="~pose" to="/mavros/local_position/pose"/>
+    </node>
+    
+    <!-- RViz Visualization -->
+    <group if="$(arg use_rviz)">
+        <node name="rviz" pkg="rviz" type="rviz" output="screen" 
+              args="-d $(find spar_node)/config/aruco_simulation.rviz" required="false">
+        </node>
+    </group>
+    
+    <!-- RQt GUI for debugging -->
+    <group if="$(arg use_rqt)">
+        <node name="rqt_gui" pkg="rqt_gui" type="rqt_gui" output="screen" required="false"/>
+    </group>
+    
+    <!-- Information Display -->
+    <node name="simulation_info" pkg="rostopic" type="rostopic" 
+          args="echo /aruco_waypoint_search_and_land_node/status -n 1" 
+          output="screen" required="false"/>
+    
+    <!-- Simulation Status -->
+    <param name="simulation_mode" value="true"/>
+    <param name="simulation_config" value="ArUco Waypoint Search and Landing Simulation"/>
+    
+    <!-- Instructions -->
+    <node name="display_instructions" pkg="rostopic" type="rostopic"
+          args="pub -r 0.1 /simulation_instructions std_msgs/String 
+                'data: === ArUco Simulation Active ===
+                - Watch RViz for drone movement and marker detection
+                - Markers: ID 12 (red), ID 25 (green), ID 33 (blue)  
+                - Use: rosservice call /aruco_waypoint_search_and_land_node/list_markers
+                - Land: rosservice call /aruco_waypoint_search_and_land_node/land_on_marker \"data: [ID]\"
+                ========================================'"
+          output="screen" required="false"/>
+    
+</launch>
