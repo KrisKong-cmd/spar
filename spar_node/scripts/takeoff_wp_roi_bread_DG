@@ -1,0 +1,722 @@
+#!/usr/bin/env python3
+
+import sys
+from math import *
+import json
+import os
+os.nice(4)
+import rospy
+import actionlib
+from actionlib_msgs.msg import GoalStatus
+
+from geometry_msgs.msg import Point, PoseStamped
+from std_msgs.msg import String
+
+from nav_msgs.msg import Path
+
+from spar_msgs.msg import FlightMotionAction, FlightMotionGoal
+
+# Libraries for interfacing with Breadcrumb
+from breadcrumb.srv import RequestPath
+from breadcrumb.srv import RequestPathRequest
+
+class Guidance():
+    def __init__(self, waypoints):
+        # Set our Boundary Values, default to X<3, Y<2, Z<2
+        self.safeRangeX = rospy.get_param("~safeRangeX", 4)
+        self.safeRangeY = rospy.get_param("~safeRangeY", 3)
+        self.safeRangeZ = rospy.get_param("~safeRangeZ", 4)
+
+        # NEW: Parameter to control sparse path usage
+        self.use_sparse_path = rospy.get_param("~use_sparse_path", True)
+
+        if not self.check_waypoints(waypoints):
+            raise ValueError("Invalid waypoint list input!")
+
+        # Internal counter to see what waypoint were are up to
+        self.waypoint_counter = 0
+
+        # Set a flag to indicate that we are doing a specific inspection
+        self.performing_roi = False
+
+        # ROI detection tracking
+        self.fire_roi_handled = False
+        self.smoke_roi_handled = False
+        self.human_roi_handled = False
+        self.bag_roi_handled = False
+
+        # Initialize payload configuration with defaults
+        self.payload_config = {
+            'payload_type': 'tino',
+            'payload_specs': {
+                'drop1_angle': 180,
+                'drop2_angle': 0,
+                'speed': 120
+            },
+            'roi_assignments': {
+                'fire': {'enabled': False, 'side': None},
+                'smoke': {'enabled': False, 'side': None},
+                'human': {'enabled': False, 'side': None},
+                'bag': {'enabled': False, 'side': None}
+            }
+        }
+        self.config_received = False
+        
+        # Detection threshold tracking
+        self.ml_detection_counts = {'fire': 0, 'smoke': 0, 'human': 0, 'bag': 0}
+        self.detection_threshold = 20
+
+        # Save the input waypoints
+        self.waypoints = waypoints
+
+        # Create persistent publishers for path visualization
+        self.pub_path_full = rospy.Publisher("/guidance/fullpath", Path, queue_size=10, latch=True)
+        self.pub_path_sparse = rospy.Publisher("/guidance/pathSparse", Path, queue_size=10, latch=True)
+        self.pub_path_dense = rospy.Publisher("/guidance/pathDense", Path, queue_size=10, latch=True)
+        self.pub_path_current = rospy.Publisher("/guidance/currentPath", Path, queue_size=10, latch=True)
+        
+        # Publisher for waypoint counter
+        self.pub_waypoint_counter = rospy.Publisher('/guidance/waypoint_counter', String, queue_size=1)
+        
+        # Wait for publishers to establish connections
+        rospy.sleep(0.5)
+        
+        # Display the full path
+        self.display_path(waypoints, self.pub_path_full, "FULL MISSION")
+
+        # Make some space to record down our current location
+        self.current_location = Point()
+        self.current_yaw = 0.0
+
+        # REVISED SETTINGS FOR HANDLING MANY WAYPOINTS
+        self.vel_linear = rospy.get_param("~vel_linear", 0.4)     # Moderate speed
+        self.vel_yaw = rospy.get_param("~vel_yaw", 0.3)          # Moderate yaw rate
+        self.velocity_vertical = rospy.get_param("~speed", 1.0)  # Vertical speed
+        
+        # CRITICAL: Much looser accuracy to prevent getting stuck on dense waypoints
+        self.accuracy_pos = rospy.get_param("~acc_pos", 0.15)    # Looser position accuracy
+        self.accuracy_yaw = rospy.get_param("~acc_yaw", 0.3)     # Looser yaw accuracy
+
+        # Get survey altitude
+        self.surveyAltitude = rospy.get_param("survey_altitude", 2)
+
+        # Create our action client
+        action_ns = rospy.get_param("~action_topic", 'spar/flight')
+        self.spar_client = actionlib.SimpleActionClient(action_ns, FlightMotionAction)
+        rospy.loginfo("Waiting for spar...")
+        self.spar_client.wait_for_server()
+
+        # Wait to connect with Breadcrumb - ENHANCED ERROR CHECKING
+        try:
+            rospy.wait_for_service('/breadcrumb/request_path', timeout=15.0)
+            self.srvc_bc = rospy.ServiceProxy('/breadcrumb/request_path', RequestPath)
+            rospy.loginfo("✓ Breadcrumb connected")
+
+            # Test the service with a simple call
+            test_req = RequestPathRequest()
+            test_req.start.x = 0.0
+            test_req.start.y = 0.0
+            test_req.start.z = 1.0
+            test_req.end.x = 0.1
+            test_req.end.y = 0.1
+            test_req.end.z = 1.0
+   
+        except rospy.ROSException:
+            rospy.logwarn("⚠ Breadcrumb service not available, paths will be direct")
+            self.srvc_bc = None
+
+        # Publisher for payload drop commands
+        self.pub_payload_fire = rospy.Publisher('/payload/drop/fire', String, queue_size=1)
+        self.pub_payload_smoke = rospy.Publisher('/payload/drop/smoke', String, queue_size=1)
+        self.pub_payload_human = rospy.Publisher('/payload/drop/human', String, queue_size=1)
+        self.pub_payload_bag = rospy.Publisher('/payload/drop/bag', String, queue_size=1)
+
+        # Subscribe to payload configuration
+        self.sub_config = rospy.Subscriber('/payload/configuration', String, self.config_callback)
+        
+        # Subscribe to detection counts (from external node - no ~ prefix)
+        self.sub_detection_counts = rospy.Subscriber('/ml_targets/detection_counts', String, self.update_detection_counts)
+
+        if not rospy.is_shutdown():
+            # Wait for configuration
+            rospy.loginfo("Waiting for payload configuration...")
+            timeout = rospy.Time.now() + rospy.Duration(10)
+            while not self.config_received and rospy.Time.now() < timeout:
+                rospy.sleep(0.1)
+
+            if not self.config_received:
+                rospy.logwarn("No configuration received, using defaults")
+            self.show_config()
+
+            # Setup first waypoint
+            self.send_wp(self.waypoints[0])
+            self.waypoint_counter += 1
+            self.publish_waypoint_counter()
+
+            # REVISED: Path planning system variables
+            self.breadcrumbWPSnextIndex = 0
+            self.breadcrumbMode = False
+            self.breadcrumbWPS = []
+            self.breadcrumb_total_waypoints = 0
+            self.breadcrumb_completed_waypoints = 0
+            self.current_path_type = "dense"  # Track whether we're using dense or sparse path
+
+            # Timer for waypoint completion checking
+            self.timer = rospy.Timer(rospy.Duration(1.0/20.0), self.check_waypoint_status)  # 20Hz
+
+            # Subscribers
+            self.sub_pose = rospy.Subscriber("~pose", PoseStamped, self.callback_pose)
+            self.sub_roi = rospy.Subscriber("~roi", PoseStamped, self.callback_inspect_roi)
+            self.sub_fire_roi = rospy.Subscriber("/yolo_detection/roi/fire", PoseStamped, self.callback_fire_roi)
+            self.sub_smoke_roi = rospy.Subscriber("/yolo_detection/roi/smoke", PoseStamped, self.callback_smoke_roi)
+            self.sub_human_roi = rospy.Subscriber("/yolo_detection/roi/human", PoseStamped, self.callback_human_roi)
+            self.sub_bag_roi = rospy.Subscriber("/yolo_detection/roi/bag", PoseStamped, self.callback_bag_roi)
+
+            rospy.loginfo("✓ Sparse path planning guidance system ready")
+            rospy.on_shutdown(lambda: self.shutdown())
+
+    def publish_waypoint_counter(self):
+        """Publish current waypoint counter for other nodes"""
+        counter_msg = String()
+        counter_msg.data = str(self.waypoint_counter)
+        self.pub_waypoint_counter.publish(counter_msg)
+
+    def config_callback(self, msg):
+        """Update configuration from GUI"""
+        try:
+            self.payload_config = json.loads(msg.data)
+            self.config_received = True
+        except Exception as e:
+            rospy.logwarn(f"Error parsing configuration: {e}")
+    
+    def update_detection_counts(self, msg):
+        """Update ML detection counts from storage node"""
+        try:
+            self.ml_detection_counts = json.loads(msg.data)
+        except:
+            pass
+
+    def show_config(self):
+        """Display current configuration"""
+        rospy.loginfo("="*60)
+        rospy.loginfo("ENHANCED SPARSE PATH PLANNING OBSTACLE AVOIDANCE SYSTEM")
+        rospy.loginfo(f"Using sparse paths: {self.use_sparse_path}")
+        rospy.loginfo(f"Position accuracy: {self.accuracy_pos}m")
+        rospy.loginfo(f"Linear velocity: {self.vel_linear}m/s")
+        rospy.loginfo(f"Breadcrumb service: {'✓ Available' if self.srvc_bc else '✗ Not available'}")
+        rospy.loginfo(f"Detection threshold: {self.detection_threshold}")
+        rospy.loginfo("="*60)
+
+    def callback_fire_roi(self, msg_in):
+        if self.waypoint_counter < 2:
+            return
+        
+        # CHECK DETECTION COUNT THRESHOLD
+        if self.ml_detection_counts.get('fire', 0) < self.detection_threshold:
+            rospy.loginfo(f"Fire detected but only {self.ml_detection_counts.get('fire', 0)}/{self.detection_threshold} detections - skipping ROI")
+            return
+        
+        if not self.fire_roi_handled and not self.performing_roi:
+            config = self.payload_config['roi_assignments']['fire']
+            if not config['enabled']:
+                return
+            self.fire_roi_handled = True
+            if config['side']:
+                self.perform_roi_with_payload(msg_in, "fire")
+            else:
+                self.callback_inspect_roi(msg_in)
+
+    def callback_smoke_roi(self, msg_in):
+        if self.waypoint_counter < 2:
+            return
+        
+        # CHECK DETECTION COUNT THRESHOLD
+        if self.ml_detection_counts.get('smoke', 0) < self.detection_threshold:
+            rospy.loginfo(f"Smoke detected but only {self.ml_detection_counts.get('smoke', 0)}/{self.detection_threshold} detections - skipping ROI")
+            return
+        
+        if not self.smoke_roi_handled and not self.performing_roi:
+            config = self.payload_config['roi_assignments']['smoke']
+            if not config['enabled']:
+                return
+            self.smoke_roi_handled = True
+            if config['side']:
+                self.perform_roi_with_payload(msg_in, "smoke")
+            else:
+                self.callback_inspect_roi(msg_in)
+
+    def callback_human_roi(self, msg_in):
+        if self.waypoint_counter < 2:
+            return
+        
+        # CHECK DETECTION COUNT THRESHOLD
+        if self.ml_detection_counts.get('human', 0) < self.detection_threshold:
+            rospy.loginfo(f"Human detected but only {self.ml_detection_counts.get('human', 0)}/{self.detection_threshold} detections - skipping ROI")
+            return
+        
+        if not self.human_roi_handled and not self.performing_roi:
+            config = self.payload_config['roi_assignments']['human']
+            if not config['enabled']:
+                return
+            self.human_roi_handled = True
+            if config['side']:
+                self.perform_roi_with_payload(msg_in, "human")
+            else:
+                self.callback_inspect_roi(msg_in)
+
+    def callback_bag_roi(self, msg_in):
+        if self.waypoint_counter < 2:
+            return
+        
+        # CHECK DETECTION COUNT THRESHOLD
+        if self.ml_detection_counts.get('bag', 0) < self.detection_threshold:
+            rospy.loginfo(f"Bag detected but only {self.ml_detection_counts.get('bag', 0)}/{self.detection_threshold} detections - skipping ROI")
+            return
+        
+        if not self.bag_roi_handled and not self.performing_roi:
+            config = self.payload_config['roi_assignments']['bag']
+            if not config['enabled']:
+                return
+            self.bag_roi_handled = True
+            if config['side']:
+                self.perform_roi_with_payload(msg_in, "bag")
+            else:
+                self.callback_inspect_roi(msg_in)
+
+    def perform_roi_with_payload(self, msg_in, target_type):
+        """ROI with payload drop"""
+        self.performing_roi = True
+        rospy.loginfo(f"Starting ROI for {target_type}")
+        
+        self.spar_client.cancel_goal()
+        rospy.sleep(1.0)
+        
+        dwp = [msg_in.pose.position.x, msg_in.pose.position.y, 0.77, 0.0]
+        self.send_wp(dwp)
+        self.spar_client.wait_for_result()
+        
+        if self.spar_client.get_state() != GoalStatus.SUCCEEDED:
+            self.performing_roi = False
+            return
+        
+        rospy.sleep(3.0)  # Hover
+        
+        # Send payload drop command
+        drop_msg = String()
+        drop_msg.data = f"drop_{target_type}"
+        
+        if target_type == "fire":
+            self.pub_payload_fire.publish(drop_msg)
+        elif target_type == "smoke":
+            self.pub_payload_smoke.publish(drop_msg)
+        elif target_type == "human":
+            self.pub_payload_human.publish(drop_msg)
+        elif target_type == "bag":
+            self.pub_payload_bag.publish(drop_msg)
+        
+        rospy.sleep(5.0)  # Wait for drop
+        self.find_optimal_return_point(msg_in.pose.position)
+        self.performing_roi = False
+
+    def find_optimal_return_point(self, roi_position):
+        """Find best return point after ROI"""
+        if self.breadcrumbMode and len(self.breadcrumbWPS) > 0:
+            # Find closest remaining waypoint
+            min_distance = float('inf')
+            best_index = self.breadcrumbWPSnextIndex
+            
+            lookahead_limit = min(len(self.breadcrumbWPS), self.breadcrumbWPSnextIndex + 10)
+            
+            for i in range(self.breadcrumbWPSnextIndex, lookahead_limit):
+                wp = self.breadcrumbWPS[i]
+                dx = wp[0] - roi_position.x
+                dy = wp[1] - roi_position.y
+                distance = sqrt(dx*dx + dy*dy)
+                
+                if distance < min_distance:
+                    min_distance = distance
+                    best_index = i
+            
+            self.breadcrumbWPSnextIndex = best_index
+            rospy.loginfo(f"Resuming at waypoint {best_index}")
+            
+            if self.breadcrumbWPSnextIndex < len(self.breadcrumbWPS):
+                self.send_wp(self.breadcrumbWPS[self.breadcrumbWPSnextIndex])
+                self.breadcrumbWPSnextIndex += 1
+            else:
+                self.waypoint_counter += 1
+                self.publish_waypoint_counter()
+                self.breadcrumbMode = False
+        
+        elif self.waypoint_counter < len(self.waypoints):
+            self.send_wp(self.waypoints[self.waypoint_counter])
+        else:
+            rospy.signal_shutdown("complete")
+
+    def takeoff(self, height=None, speed=None):
+        if height is None:
+            height = self.surveyAltitude
+        if speed is None:
+            speed = self.velocity_vertical
+
+        goal = FlightMotionGoal()
+        goal.motion = FlightMotionGoal.MOTION_TAKEOFF
+        goal.position.z = height
+        goal.velocity_vertical = speed
+        goal.wait_for_convergence = True
+        goal.position_radius = self.accuracy_pos
+        goal.yaw_range = self.accuracy_yaw
+        
+        self.spar_client.send_goal(goal)
+        self.spar_client.wait_for_result()
+        
+        return self.spar_client.get_state() == GoalStatus.SUCCEEDED
+
+    def check_waypoints(self, wps):
+        if not isinstance(wps, list) or len(wps) < 1:
+            return False
+        for wp in wps:
+            if not self.check_waypoint(wp):
+                return False
+        return True
+
+    def check_waypoint(self, wp):
+        if not isinstance(wp, list) or len(wp) != 4:
+            return False
+        if abs(wp[0]) > self.safeRangeX or abs(wp[1]) > self.safeRangeY or wp[2] > self.safeRangeZ:
+            return False
+        return True
+
+    def shutdown(self):
+        rospy.loginfo("Shutting down enhanced sparse path planning guidance")
+        self.spar_client.cancel_goal()
+
+    def callback_pose(self, msg_in):
+        self.current_location = msg_in.pose.position
+        self.current_yaw = 2.0 * atan2(msg_in.pose.orientation.z, msg_in.pose.orientation.w)
+
+    def callback_inspect_roi(self, msg_in):
+        """Generic ROI inspection"""
+        if self.performing_roi:
+            return
+        
+        self.performing_roi = True
+        self.spar_client.cancel_goal()
+        rospy.sleep(1.0)
+        
+        dwp = [msg_in.pose.position.x, msg_in.pose.position.y, 0.77, 0.0]
+        self.send_wp(dwp)
+        self.spar_client.wait_for_result()
+        
+        if self.spar_client.get_state() != GoalStatus.SUCCEEDED:
+            rospy.signal_shutdown("cancelled")
+            return
+        
+        rospy.sleep(10)  # Observe
+        self.find_optimal_return_point(msg_in.pose.position)
+        self.performing_roi = False
+
+    def send_wp(self, wp):
+        """Send waypoint with configured accuracy"""
+        if not self.check_waypoint(wp):
+            return False
+
+        goal = FlightMotionGoal()
+        goal.motion = FlightMotionGoal.MOTION_GOTO
+        goal.position.x = wp[0]
+        goal.position.y = wp[1]
+        goal.position.z = wp[2]
+        goal.yaw = wp[3]
+        goal.velocity_vertical = self.vel_linear
+        goal.velocity_horizontal = self.vel_linear
+        goal.yawrate = self.vel_yaw
+        goal.wait_for_convergence = True
+        goal.position_radius = self.accuracy_pos
+        goal.yaw_range = self.accuracy_yaw
+
+        self.spar_client.send_goal(goal)
+
+    def check_waypoint_status(self, te):
+        """ENHANCED Check waypoint completion with sparse path support"""
+        if not self.performing_roi:
+            if self.spar_client.get_state() == GoalStatus.SUCCEEDED:
+                
+                if self.breadcrumbMode:
+                    # Processing path segment
+                    self.breadcrumb_completed_waypoints += 1
+                    progress = (self.breadcrumb_completed_waypoints * 100.0) / max(self.breadcrumb_total_waypoints, 1)
+                    
+                    # Log progress based on path type
+                    if self.current_path_type == "sparse":
+                        rospy.loginfo("Sparse path progress: %d/%d (%.1f%%)", 
+                                    self.breadcrumb_completed_waypoints, 
+                                    self.breadcrumb_total_waypoints, progress)
+                    else:
+                        # Log every 10th waypoint to reduce spam for dense paths
+                        if self.breadcrumb_completed_waypoints % 10 == 0 or progress >= 100:
+                            rospy.loginfo("Dense path progress: %d/%d (%.1f%%)", 
+                                        self.breadcrumb_completed_waypoints, 
+                                        self.breadcrumb_total_waypoints, progress)
+                    
+                    # Continue with next waypoint
+                    if self.breadcrumbWPSnextIndex < len(self.breadcrumbWPS):
+                        self.send_wp(self.breadcrumbWPS[self.breadcrumbWPSnextIndex])
+                        self.breadcrumbWPSnextIndex += 1
+                    else:
+                        # Finished this segment
+                        self.waypoint_counter += 1
+                        self.publish_waypoint_counter()
+                        self.breadcrumbMode = False
+                        rospy.loginfo("✓ Path segment complete! Processed %d %s waypoints", 
+                                    self.breadcrumb_total_waypoints, self.current_path_type)
+                else:
+                    rospy.loginfo("✓ Main waypoint %d reached", self.waypoint_counter)
+
+                # Plan next segment
+                if self.waypoint_counter < len(self.waypoints) and not self.breadcrumbMode:
+                    if self.srvc_bc is not None:
+                        try:
+                            # Request path from breadcrumb service
+                            req = RequestPathRequest()
+                            req.start.x = self.waypoints[self.waypoint_counter-1][0]
+                            req.start.y = self.waypoints[self.waypoint_counter-1][1]
+                            req.start.z = self.waypoints[self.waypoint_counter-1][2]
+                            req.end.x = self.waypoints[self.waypoint_counter][0]
+                            req.end.y = self.waypoints[self.waypoint_counter][1]
+                            req.end.z = self.waypoints[self.waypoint_counter][2]
+
+                            rospy.loginfo("🔍 Requesting path from [%.2f, %.2f] to [%.2f, %.2f]",
+                                        req.start.x, req.start.y, req.end.x, req.end.y)
+
+                            rospy.loginfo("DEBUG: Calling breadcrumb service...")
+                            res = self.srvc_bc(req)
+
+                            # Print first few points for debugging
+                            if len(res.path.poses) > 0:
+                                rospy.loginfo("DEBUG: Dense path first point: (%.3f, %.3f, %.3f)",
+                                            res.path.poses[0].position.x, res.path.poses[0].position.y, res.path.poses[0].position.z)
+                                if len(res.path.poses) > 1:
+                                    rospy.loginfo("DEBUG: Dense path last point: (%.3f, %.3f, %.3f)",
+                                                res.path.poses[-1].position.x, res.path.poses[-1].position.y, res.path.poses[-1].position.z)
+
+                            if len(res.path_sparse.poses) > 0:
+                                rospy.loginfo("DEBUG: Sparse path first point: (%.3f, %.3f, %.3f)",
+                                            res.path_sparse.poses[0].position.x, res.path_sparse.poses[0].position.y, res.path_sparse.poses[0].position.z)
+                            else:
+                                rospy.logerr("DEBUG: ⚠ Sparse path is completely empty!")
+                            rospy.loginfo("DEBUG: =======================================")
+
+                            # ENHANCED: Choose between sparse and dense path with validation
+                            path_to_use = None
+                            path_type = "direct"
+
+                            # FORCE SPARSE PATH USAGE - NO FALLBACK FOR DEBUGGING
+                            if self.use_sparse_path:
+                                if len(res.path_sparse.poses) > 0:
+                                    path_to_use = res.path_sparse.poses
+                                    path_type = "sparse"
+                                    rospy.loginfo("✓ DEBUG: Using SPARSE path with %d waypoints", len(path_to_use))
+                                else:
+                                    rospy.logerr("ERROR: Sparse path requested but breadcrumb returned EMPTY sparse path!")
+                                    rospy.logerr("ERROR: This is the problem we need to fix!")
+                                    rospy.logerr("ERROR: Dense path has %d points, but sparse path has 0", len(res.path.poses))
+                                    rospy.logerr("ERROR: Stopping execution to show the issue...")
+                                    return  # Stop execution to force error visibility
+                            else:
+                                path_to_use = res.path.poses
+                                path_type = "dense"
+                                rospy.loginfo("✓ DEBUG: Using DENSE path with %d waypoints", len(path_to_use))
+
+                            if path_to_use is not None and len(path_to_use) > 0:
+                                # Convert to waypoint list
+                                breadcrumbWPS = []
+                                for pose in path_to_use:
+                                    breadcrumbWPS.append([
+                                        pose.position.x,
+                                        pose.position.y,
+                                        pose.position.z,
+                                        0.0
+                                    ])
+
+                                self.breadcrumbWPS = breadcrumbWPS
+                                self.breadcrumb_total_waypoints = len(breadcrumbWPS)
+                                self.breadcrumb_completed_waypoints = 0
+                                self.current_path_type = path_type
+                                
+                                # ENHANCED: Visualize the path with proper publisher
+                                if path_type == "sparse":
+                                    rospy.loginfo("DEBUG: Publishing sparse path to /guidance/pathSparse")
+                                    self.display_path(breadcrumbWPS, self.pub_path_sparse, "SPARSE PATH")
+                                else:
+                                    rospy.loginfo("DEBUG: Publishing dense path to /guidance/pathDense")
+                                    self.display_path(breadcrumbWPS, self.pub_path_dense, "DENSE PATH")
+
+                                
+                                self.display_path(breadcrumbWPS, self.pub_path_current, "CURRENT PATH")
+                                    
+                                self.breadcrumbMode = True
+                                self.breadcrumbWPSnextIndex = 0
+
+                                rospy.loginfo("="*60)
+                                rospy.loginfo("  Total waypoints: %d", self.breadcrumb_total_waypoints)
+                                
+                                
+                                # Start the first waypoint
+                                if len(self.breadcrumbWPS) > 0:
+                                    self.send_wp(self.breadcrumbWPS[0])
+                                    self.breadcrumbWPSnextIndex = 1
+                                
+                            else:
+                                rospy.logwarn("⚠ No valid path found from breadcrumb, using direct routing")
+                                self.send_wp(self.waypoints[self.waypoint_counter])
+                                self.waypoint_counter += 1
+                                self.publish_waypoint_counter()
+
+                        except Exception as e:
+                            rospy.logwarn(" Breadcrumb service failed: %s", str(e))
+                            rospy.logwarn("   Falling back to direct path")
+                            self.send_wp(self.waypoints[self.waypoint_counter])
+                            self.waypoint_counter += 1
+                            self.publish_waypoint_counter()
+                    else:
+                        # No breadcrumb service
+                        rospy.loginfo("➡ No breadcrumb service, using direct path")
+                        self.send_wp(self.waypoints[self.waypoint_counter])
+                        self.waypoint_counter += 1
+                        self.publish_waypoint_counter()
+                        
+                elif self.waypoint_counter >= len(self.waypoints):
+                    rospy.loginfo("="*60)
+                    rospy.loginfo(" ENHANCED SPARSE PATH PLANNING MISSION COMPLETE!")
+                    rospy.loginfo("="*60)
+                    rospy.signal_shutdown("complete")
+                    
+            elif self.spar_client.get_state() in [GoalStatus.PREEMPTED, GoalStatus.ABORTED, GoalStatus.REJECTED]:
+                rospy.loginfo("❌ Mission cancelled!")
+                rospy.signal_shutdown("cancelled")
+
+    def display_path(self, wps, publisher, path_description):
+        """FIXED: Display path for visualization using persistent publishers"""
+        msg = Path()
+        msg.header.frame_id = "/map"
+        msg.header.stamp = rospy.Time.now()
+
+        for wp in wps:
+            pose = PoseStamped()
+            pose.header.frame_id = "/map"
+            pose.header.stamp = rospy.Time.now()
+            pose.pose.position.x = wp[0]
+            pose.pose.position.y = wp[1]
+            pose.pose.position.z = wp[2]
+            pose.pose.orientation.w = 1.0
+            msg.poses.append(pose)
+
+        publisher.publish(msg)
+        
+        rospy.loginfo("📍 Published %s with %d points", path_description, len(wps))
+
+
+def main(args):
+    rospy.init_node('enhanced_sparse_path_guidance')
+    surveyAltitude = rospy.get_param("survey_altitude", 2)
+
+    # Waypoint list
+    wpsR1 = [[ 0, 0, surveyAltitude, 0.0],
+            [ 3.5, 2.0, surveyAltitude, 0.0],
+            [ 3.5, -2.8, surveyAltitude, 0.0],
+            [ 2.75, -2.8, surveyAltitude, 0.0],
+            [ 2.75, 2.0, surveyAltitude, 0.0],
+            [ 2.0, 2.0, surveyAltitude, 0.0],
+            [ 2.0, -2.8, surveyAltitude, 0.0],
+            [ 1.25, -2.8, surveyAltitude, 0.0],
+            [ 1.25, 2.0, surveyAltitude, 0.0],
+            [ 0.5, 2.0, surveyAltitude, 0.0],
+            [ 0.5, -2.8, surveyAltitude, 0.0],
+            [ -0.25, -2.8, surveyAltitude, 0.0],
+            [ -0.25, 2.0, surveyAltitude, 0.0],
+            [ -1.0, 2.0, surveyAltitude, 0.0],
+            [ -1.0, -2.8, surveyAltitude, 0.0],
+            [ -1.75, -2.8, surveyAltitude, 0.0],
+            [ -1.75, 2.0, surveyAltitude, 0.0],
+            [ -2.5, 2.0, surveyAltitude, 0.0],
+            [ -2.5, -2.8, surveyAltitude, 0.0],
+            [ -3.0, -2.8, surveyAltitude, 0.0],
+            [ -3.0, 2.0, surveyAltitude, 0.0],
+            [ -3.5, 2.0, surveyAltitude, 0.0],
+            [ -3.5, -2.8, surveyAltitude, 0.0]]
+
+    wpsR2 = [[ 0, 0, surveyAltitude*2, 0.0],
+            [ 3.5, 2.0, surveyAltitude*2, 0.0],
+            [ 3.5, -2.8, surveyAltitude*2, 0.0],
+            [ 2.75, -2.8, surveyAltitude*2, 0.0],
+            [ 2.75, 2.0, surveyAltitude*2, 0.0],
+            [ 2.0, 2.0, surveyAltitude*2, 0.0],
+            [ 2.0, -2.8, surveyAltitude*2, 0.0],
+            [ 1.25, -2.8, surveyAltitude*2, 0.0],
+            [ 1.25, 2.0, surveyAltitude*2, 0.0],
+            [ 0.5, 2.0, surveyAltitude*2, 0.0],
+            [ 0.5, -2.8, surveyAltitude*2, 0.0],
+            [ -0.25, -2.8, surveyAltitude*2, 0.0],
+            [ -0.25, 2.0, surveyAltitude*2, 0.0],
+            [ -1.0, 2.0, surveyAltitude*2, 0.0],
+            [ -1.0, -2.8, surveyAltitude*2, 0.0],
+            [ -1.75, -2.8, surveyAltitude*2, 0.0],
+            [ -1.75, 2.0, surveyAltitude*2, 0.0],
+            [ -2.5, 2.0, surveyAltitude*2, 0.0],
+            [ -2.5, -2.8, surveyAltitude*2, 0.0],
+            [ -3.0, -2.8, surveyAltitude*2, 0.0],
+            [ -3.0, 2.0, surveyAltitude*2, 0.0],
+            [ -3.5, 2.0, surveyAltitude*2, 0.0],
+            [ -3.5, -2.8, surveyAltitude*2, 0.0]]
+
+    # Third waypoint set for high altitude (2.3m and above)
+    wpsR3 = [[ 0, 0, surveyAltitude, 0.0],
+            [ 3.5, 2.0, surveyAltitude, 0.0],
+            [ 3.5, -2.0, surveyAltitude, 0.0],
+            [ 2.5, -2.0, surveyAltitude, 0.0],
+            [ 2.5, 2.0, surveyAltitude, 0.0],
+            [ 1.5, 2.0, surveyAltitude, 0.0],
+            [ 1.5, -2.0, surveyAltitude, 0.0],
+            [ 0.5, -2.0, surveyAltitude, 0.0],
+            [ 0.5, 2.0, surveyAltitude, 0.0],
+            [ -0.5, 2.0, surveyAltitude, 0.0],
+            [ -0.5, -2.0, surveyAltitude, 0.0],
+            [ -1.5, -2.0, surveyAltitude, 0.0],
+            [ -1.5, 2.0, surveyAltitude, 0.0],
+            [ -2.5, 2.0, surveyAltitude, 0.0],
+            [ -2.5, -2.0, surveyAltitude, 0.0],
+            [ -3.5, -2.0, surveyAltitude, 0.0],
+            [ -3.5, 2.0, surveyAltitude, 0.0]]
+
+    # Select waypoint set based on survey altitude
+    # Less than 1.5m: use wpsR2
+    # Between 1.5m and 2.3m: use wpsR1
+    # 2.3m and above: use wpsR3
+    if surveyAltitude < 1.5:
+        wps = wpsR2
+        rospy.loginfo("Using LOW altitude waypoints (< 1.5m): wpsR2")
+    elif surveyAltitude < 2.3:
+        wps = wpsR1
+        rospy.loginfo("Using MEDIUM altitude waypoints (1.5m - 2.3m): wpsR1")
+    else:
+        wps = wpsR3
+        rospy.loginfo("Using HIGH altitude waypoints (>= 2.3m): wpsR3")
+
+    rospy.loginfo("="*60)
+    rospy.loginfo("ENHANCED SPARSE PATH PLANNING OBSTACLE AVOIDANCE SYSTEM")
+    rospy.loginfo("Main waypoints: %d", len(wps))
+    use_sparse = rospy.get_param("~use_sparse_path", True)
+    rospy.loginfo("Sparse path enabled: %s", "YES" if use_sparse else "NO")
+    rospy.loginfo("Each segment will use optimal path planning")
+    rospy.loginfo("="*60)
+
+    guide = Guidance(wps)
+    rospy.spin()
+
+
+if __name__ == '__main__':
+    try:
+        main(sys.argv)
+    except rospy.ROSInterruptException:
+        pass
+    print('Enhanced Sparse Path Planning Guidance Closed')

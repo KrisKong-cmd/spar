@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+
+"""
+ArUco Marker Autonomous Landing with Obstacle Avoidance
+This node handles autonomous landing on ArUco markers selected in RViz
+"""
+
+import rospy
+import actionlib
+from actionlib_msgs.msg import GoalStatus
+from math import sqrt, atan2
+import numpy as np
+
+from geometry_msgs.msg import PoseStamped, Point
+from std_msgs.msg import String
+from nav_msgs.msg import Path
+from visualization_msgs.msg import Marker
+
+from spar_msgs.msg import FlightMotionAction, FlightMotionGoal
+
+# Breadcrumb path planning service
+from breadcrumb.srv import RequestPath, RequestPathRequest
+
+class ArUcoLanding:
+    def __init__(self):
+        rospy.init_node('aruco_landing', anonymous=True)
+        
+        # Configuration parameters
+        self.use_breadcrumb = rospy.get_param("~use_breadcrumb", True)  # Enable/disable obstacle avoidance
+        self.use_sparse_path = rospy.get_param("~use_sparse_path", True)  # Use sparse path if available
+        self.survey_altitude = rospy.get_param("~survey_altitude", 2.0)  # Default flight altitude
+        self.landing_speed = rospy.get_param("~landing_speed", 0.3)  # Vertical landing speed
+        self.centering_speed = rospy.get_param("~centering_speed", 0.2)  # Horizontal centering speed
+        self.position_accuracy = rospy.get_param("~position_accuracy", 0.1)  # Position accuracy for waypoints
+        self.yaw_accuracy = rospy.get_param("~yaw_accuracy", 0.2)  # Yaw accuracy
+        self.final_landing_height = 0.75  # Height for final centering before landing
+        self.aruco_timeout = 10.0  # Timeout for ArUco detection at target
+        
+        # State management
+        self.is_landing = False
+        self.target_marker_id = None
+        self.target_position = None
+        self.current_position = Point()
+        self.current_yaw = 0.0
+        self.last_aruco_detection_time = None
+        self.aruco_detected_at_target = False
+        
+        # Create SPAR action client
+        action_ns = rospy.get_param("~action_topic", 'spar/flight')
+        self.spar_client = actionlib.SimpleActionClient(action_ns, FlightMotionAction)
+        rospy.loginfo("Waiting for SPAR action server...")
+        self.spar_client.wait_for_server()
+        rospy.loginfo("✓ SPAR action server connected")
+        
+        # Setup Breadcrumb service if enabled
+        self.breadcrumb_service = None
+        if self.use_breadcrumb:
+            try:
+                rospy.loginfo("Waiting for Breadcrumb path planning service...")
+                rospy.wait_for_service('/breadcrumb/request_path', timeout=10.0)
+                self.breadcrumb_service = rospy.ServiceProxy('/breadcrumb/request_path', RequestPath)
+                rospy.loginfo("✓ Breadcrumb service connected")
+            except rospy.ROSException:
+                rospy.logwarn("⚠ Breadcrumb service not available - will use direct paths")
+                self.use_breadcrumb = False
+        
+        # Publishers
+        self.pub_path = rospy.Publisher('/aruco_landing/path', Path, queue_size=1, latch=True)
+        self.pub_status = rospy.Publisher('/aruco_landing/status', String, queue_size=1)
+        self.pub_target_marker = rospy.Publisher('/aruco_landing/target_marker', Marker, queue_size=1, latch=True)
+        
+        # Subscribers
+        self.sub_navigation_target = rospy.Subscriber('/aruco_navigation/target', PoseStamped, self.navigation_target_callback)
+        self.sub_current_pose = rospy.Subscriber('/mavros/local_position/pose', PoseStamped, self.pose_callback)
+        self.sub_aruco_detection = rospy.Subscriber('/aruco_detection/roi', PoseStamped, self.aruco_detection_callback)
+        
+        rospy.loginfo("="*60)
+        rospy.loginfo("ArUco Autonomous Landing System Ready")
+        rospy.loginfo(f"Breadcrumb obstacle avoidance: {'ENABLED' if self.use_breadcrumb else 'DISABLED'}")
+        rospy.loginfo(f"Survey altitude: {self.survey_altitude}m")
+        rospy.loginfo(f"Landing speed: {self.landing_speed}m/s")
+        rospy.loginfo("Click on an ArUco marker in RViz to initiate landing sequence")
+        rospy.loginfo("="*60)
+        
+    def pose_callback(self, msg):
+        """Update current drone position"""
+        self.current_position = msg.pose.position
+        self.current_yaw = 2.0 * atan2(msg.pose.orientation.z, msg.pose.orientation.w)
+    
+    def aruco_detection_callback(self, msg):
+        """Handle ArUco marker detection during landing"""
+        if not self.is_landing:
+            return
+            
+        # Extract marker ID from frame_id
+        if msg.header.frame_id.startswith("aruco_"):
+            detected_id = msg.header.frame_id.replace("aruco_", "")
+            
+            # Check if it's the target marker
+            if self.target_marker_id and detected_id in self.target_marker_id:
+                self.aruco_detected_at_target = True
+                self.last_aruco_detection_time = rospy.Time.now()
+                
+                # Update target position with latest detection for centering
+                self.target_position = Point(
+                    x=msg.pose.position.x,
+                    y=msg.pose.position.y,
+                    z=msg.pose.position.z
+                )
+    
+    def navigation_target_callback(self, msg):
+        """Handle navigation target from ArUco storage when marker is clicked"""
+        if self.is_landing:
+            rospy.logwarn("Already performing landing sequence - ignoring new target")
+            return
+        
+        # Extract marker ID from frame_id
+        if msg.header.frame_id.startswith("aruco_"):
+            self.target_marker_id = msg.header.frame_id.replace("aruco_", "")
+        else:
+            self.target_marker_id = "unknown"
+        
+        self.target_position = msg.pose.position
+        
+        rospy.loginfo("="*60)
+        rospy.loginfo(f"🎯 Landing target received: ArUco {self.target_marker_id}")
+        rospy.loginfo(f"   Position: ({self.target_position.x:.2f}, {self.target_position.y:.2f}, {self.target_position.z:.2f})")
+        rospy.loginfo("="*60)
+        
+        # Visualize target
+        self.visualize_target()
+        
+        # Start landing sequence
+        self.execute_landing_sequence()
+    
+    def visualize_target(self):
+        """Publish target marker for visualization"""
+        marker = Marker()
+        marker.header.frame_id = "map"
+        marker.header.stamp = rospy.Time.now()
+        marker.ns = "landing_target"
+        marker.id = 0
+        marker.type = Marker.CYLINDER
+        marker.action = Marker.ADD
+        
+        marker.pose.position = self.target_position
+        marker.pose.orientation.w = 1.0
+        
+        marker.scale.x = 0.5
+        marker.scale.y = 0.5
+        marker.scale.z = 0.05
+        
+        marker.color.r = 1.0
+        marker.color.g = 0.0
+        marker.color.b = 0.0
+        marker.color.a = 0.5
+        
+        marker.lifetime = rospy.Duration(0)
+        
+        self.pub_target_marker.publish(marker)
+    
+    def execute_landing_sequence(self):
+        """Main landing sequence with obstacle avoidance"""
+        self.is_landing = True
+        self.publish_status("INITIATING LANDING SEQUENCE")
+        
+        try:
+            # Step 1: Navigate to position above target at survey altitude
+            rospy.loginfo("Step 1: Navigating to target at survey altitude...")
+            
+            # Create waypoints
+            start_wp = [self.current_position.x, self.current_position.y, self.survey_altitude, self.current_yaw]
+            target_wp = [self.target_position.x, self.target_position.y, self.survey_altitude, 0.0]
+            
+            # Get path (with or without obstacle avoidance)
+            path = self.get_path_to_target(start_wp, target_wp)
+            
+            if path:
+                # Execute path
+                for i, wp in enumerate(path):
+                    rospy.loginfo(f"  Waypoint {i+1}/{len(path)}: ({wp[0]:.2f}, {wp[1]:.2f}, {wp[2]:.2f})")
+                    if not self.send_waypoint(wp):
+                        rospy.logerr("Failed to reach waypoint - aborting landing")
+                        self.abort_landing()
+                        return
+                
+                rospy.loginfo("✓ Reached position above target")
+            else:
+                rospy.logerr("Failed to plan path - aborting landing")
+                self.abort_landing()
+                return
+            
+            # Step 2: Wait for ArUco detection or timeout
+            rospy.loginfo("Step 2: Looking for ArUco marker...")
+            self.publish_status("SEARCHING FOR ARUCO")
+            
+            timeout_time = rospy.Time.now() + rospy.Duration(self.aruco_timeout)
+            self.aruco_detected_at_target = False
+            
+            while rospy.Time.now() < timeout_time and not self.aruco_detected_at_target:
+                rospy.sleep(0.1)
+            
+            if self.aruco_detected_at_target:
+                rospy.loginfo(f"✓ ArUco marker {self.target_marker_id} detected")
+                self.perform_precision_landing()
+            else:
+                rospy.logwarn(f"⚠ No ArUco detection after {self.aruco_timeout}s - performing blind landing")
+                self.perform_blind_landing()
+                
+        except Exception as e:
+            rospy.logerr(f"Landing sequence error: {e}")
+            self.abort_landing()
+    
+    def perform_precision_landing(self):
+        """Perform precision landing with continuous ArUco tracking"""
+        self.publish_status("PRECISION LANDING")
+        rospy.loginfo("Step 3: Performing precision landing with ArUco tracking...")
+        
+        # Descend while continuously centering on ArUco
+        current_height = self.current_position.z
+        
+        while current_height > self.final_landing_height:
+            # Center on latest ArUco detection
+            if self.aruco_detected_at_target:
+                centering_goal = FlightMotionGoal()
+                centering_goal.motion = FlightMotionGoal.MOTION_GOTO
+                centering_goal.position.x = self.target_position.x
+                centering_goal.position.y = self.target_position.y
+                centering_goal.position.z = current_height - 0.2  # Descend 20cm at a time
+                centering_goal.yaw = 0.0
+                centering_goal.velocity_horizontal = self.centering_speed
+                centering_goal.velocity_vertical = self.landing_speed
+                centering_goal.wait_for_convergence = True
+                centering_goal.position_radius = self.position_accuracy
+                centering_goal.yaw_range = self.yaw_accuracy
+                
+                self.spar_client.send_goal(centering_goal)
+                self.spar_client.wait_for_result(rospy.Duration(5.0))
+                
+                if self.spar_client.get_state() != GoalStatus.SUCCEEDED:
+                    rospy.logwarn("Centering adjustment failed")
+                
+            current_height = self.current_position.z
+            rospy.loginfo(f"  Height: {current_height:.2f}m")
+        
+        # Final centering at 0.75m
+        rospy.loginfo("Step 4: Final centering at 0.75m...")
+        if self.aruco_detected_at_target:
+            final_centering = FlightMotionGoal()
+            final_centering.motion = FlightMotionGoal.MOTION_GOTO
+            final_centering.position.x = self.target_position.x
+            final_centering.position.y = self.target_position.y
+            final_centering.position.z = self.final_landing_height
+            final_centering.yaw = 0.0
+            final_centering.velocity_horizontal = self.centering_speed
+            final_centering.velocity_vertical = self.landing_speed
+            final_centering.wait_for_convergence = True
+            final_centering.position_radius = 0.05  # Tighter accuracy for final centering
+            final_centering.yaw_range = self.yaw_accuracy
+            
+            self.spar_client.send_goal(final_centering)
+            self.spar_client.wait_for_result(rospy.Duration(10.0))
+        
+        # Land regardless of position - LAND command only needs motion type and speed
+        rospy.loginfo("Step 5: Landing...")
+        self.publish_status("LANDING")
+        land_goal = FlightMotionGoal()
+        land_goal.motion = FlightMotionGoal.MOTION_LAND
+        land_goal.velocity_vertical = self.landing_speed
+        # No other parameters needed for LAND
+        
+        self.spar_client.send_goal(land_goal)
+        self.spar_client.wait_for_result()
+        
+        if self.spar_client.get_state() == GoalStatus.SUCCEEDED:
+            rospy.loginfo("✓ Landing complete!")
+            self.publish_status("LANDED")
+        else:
+            rospy.logerr("Landing failed")
+            self.publish_status("LANDING FAILED")
+        
+        self.is_landing = False
+    
+    def perform_blind_landing(self):
+        """Perform landing without ArUco detection"""
+        self.publish_status("BLIND LANDING")
+        rospy.loginfo("Step 3: Performing blind landing...")
+        
+        # Land straight down - LAND command only needs motion type and speed
+        land_goal = FlightMotionGoal()
+        land_goal.motion = FlightMotionGoal.MOTION_LAND
+        land_goal.velocity_vertical = self.landing_speed
+        # No other parameters needed for LAND
+        
+        self.spar_client.send_goal(land_goal)
+        self.spar_client.wait_for_result()
+        
+        if self.spar_client.get_state() == GoalStatus.SUCCEEDED:
+            rospy.loginfo("✓ Blind landing complete")
+            self.publish_status("LANDED (BLIND)")
+        else:
+            rospy.logerr("Blind landing failed")
+            self.publish_status("LANDING FAILED")
+        
+        self.is_landing = False
+    
+    def get_path_to_target(self, start_wp, target_wp):
+        """Get path to target with optional obstacle avoidance"""
+        if self.use_breadcrumb and self.breadcrumb_service:
+            try:
+                # Request path from Breadcrumb
+                req = RequestPathRequest()
+                req.start.x = start_wp[0]
+                req.start.y = start_wp[1]
+                req.start.z = start_wp[2]
+                req.end.x = target_wp[0]
+                req.end.y = target_wp[1]
+                req.end.z = target_wp[2]
+                
+                rospy.loginfo(f"  Requesting path from Breadcrumb...")
+                res = self.breadcrumb_service(req)
+                
+                # Choose sparse or dense path
+                if self.use_sparse_path and len(res.path_sparse.poses) > 0:
+                    path_poses = res.path_sparse.poses
+                    rospy.loginfo(f"  Using sparse path with {len(path_poses)} waypoints")
+                elif len(res.path.poses) > 0:
+                    path_poses = res.path.poses
+                    rospy.loginfo(f"  Using dense path with {len(path_poses)} waypoints")
+                else:
+                    rospy.logwarn("  Breadcrumb returned empty path - using direct route")
+                    return [start_wp, target_wp]
+                
+                # Convert poses to waypoints
+                path = []
+                for pose in path_poses:
+                    path.append([
+                        pose.position.x,
+                        pose.position.y,
+                        pose.position.z,
+                        0.0
+                    ])
+                
+                # Visualize path
+                self.visualize_path(path)
+                return path
+                
+            except Exception as e:
+                rospy.logwarn(f"  Breadcrumb failed: {e} - using direct path")
+                return [start_wp, target_wp]
+        else:
+            rospy.loginfo("  Using direct path (no obstacle avoidance)")
+            return [start_wp, target_wp]
+    
+    def send_waypoint(self, wp):
+        """Send waypoint command to SPAR"""
+        goal = FlightMotionGoal()
+        goal.motion = FlightMotionGoal.MOTION_GOTO
+        goal.position.x = wp[0]
+        goal.position.y = wp[1]
+        goal.position.z = wp[2]
+        goal.yaw = wp[3]
+        goal.velocity_horizontal = 0.5
+        goal.velocity_vertical = 0.5
+        goal.yawrate = 0.3
+        goal.wait_for_convergence = True
+        goal.position_radius = self.position_accuracy
+        goal.yaw_range = self.yaw_accuracy
+        
+        self.spar_client.send_goal(goal)
+        self.spar_client.wait_for_result()
+        
+        return self.spar_client.get_state() == GoalStatus.SUCCEEDED
+    
+    def visualize_path(self, waypoints):
+        """Publish path for visualization"""
+        path_msg = Path()
+        path_msg.header.frame_id = "map"
+        path_msg.header.stamp = rospy.Time.now()
+        
+        for wp in waypoints:
+            pose = PoseStamped()
+            pose.header.frame_id = "map"
+            pose.header.stamp = rospy.Time.now()
+            pose.pose.position.x = wp[0]
+            pose.pose.position.y = wp[1]
+            pose.pose.position.z = wp[2]
+            pose.pose.orientation.w = 1.0
+            path_msg.poses.append(pose)
+        
+        self.pub_path.publish(path_msg)
+    
+    def publish_status(self, status):
+        """Publish current status"""
+        msg = String()
+        msg.data = status
+        self.pub_status.publish(msg)
+        rospy.loginfo(f"Status: {status}")
+    
+    def abort_landing(self):
+        """Abort landing sequence"""
+        self.publish_status("ABORTED")
+        self.spar_client.cancel_goal()
+        self.is_landing = False
+        rospy.logwarn("Landing sequence aborted")
+
+def main():
+    try:
+        landing = ArUcoLanding()
+        rospy.spin()
+    except rospy.ROSInterruptException:
+        pass
+    except KeyboardInterrupt:
+        rospy.loginfo("Shutdown requested")
+    finally:
+        rospy.loginfo("ArUco landing node shutdown")
+
+if __name__ == '__main__':
+    main()

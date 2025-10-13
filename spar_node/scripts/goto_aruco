@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+
+"""
+ArUco Navigation Script
+This node handles navigation to ArUco markers when selected in RViz.
+Listens for navigation targets from the storage node and executes
+the flight and landing sequence using the SPAR action server.
+"""
+
+import rospy
+import actionlib
+from actionlib_msgs.msg import GoalStatus
+from geometry_msgs.msg import PoseStamped
+from std_msgs.msg import String
+from spar_msgs.msg import FlightMotionAction, FlightMotionGoal
+import signal
+import sys
+import threading
+
+class GoToArUco:
+    def __init__(self):
+        rospy.init_node('goto_aruco', anonymous=True)
+        
+        # Parameters
+        self.camera_offset_x = rospy.get_param("~camera_offset_x", 0.15)  # Camera 15cm in front of drone center
+        self.camera_offset_y = rospy.get_param("~camera_offset_y", 0.0)
+        self.hover_altitude = rospy.get_param("~hover_altitude", 0.5)  # Hover at 0.5m before landing
+        self.approach_speed = rospy.get_param("~approach_speed", 0.3)
+        self.landing_speed = rospy.get_param("~landing_speed", 0.2)
+        self.position_accuracy = rospy.get_param("~position_accuracy", 0.15)
+        self.yaw_accuracy = rospy.get_param("~yaw_accuracy", 0.2)
+        
+        # Get the pose topic from parameter (can be /uavasr/pose for sim or /mavros/local_position/pose for real)
+        self.drone_pose_topic = rospy.get_param("~drone_pose_topic", "/uavasr/pose")
+        
+        # Current drone position
+        self.current_pose = None
+        self.navigation_active = False
+        self.navigation_lock = threading.Lock()
+        
+        # Action client for flight control
+        action_ns = rospy.get_param("~action_topic", 'spar/flight')
+        self.spar_client = actionlib.SimpleActionClient(action_ns, FlightMotionAction)
+        rospy.loginfo("Waiting for SPAR action server...")
+        self.spar_client.wait_for_server()
+        rospy.loginfo("Connected to SPAR")
+        
+        # Publishers
+        self.pub_status = rospy.Publisher('/aruco_navigation/status', String, queue_size=10)
+        
+        # Subscriber for navigation targets from storage node
+        self.sub_navigation_target = rospy.Subscriber('/aruco_navigation/target', PoseStamped, self.navigation_target_callback)
+        
+        # Subscriber for drone pose
+        self.sub_drone_pose = rospy.Subscriber(self.drone_pose_topic, PoseStamped, self.pose_callback)
+        
+        rospy.loginfo(f"Using drone pose topic: {self.drone_pose_topic}")
+        
+        # Setup signal handlers for graceful shutdown
+        signal.signal(signal.SIGINT, self.signal_handler)
+        signal.signal(signal.SIGTERM, self.signal_handler)
+        
+        rospy.loginfo("ArUco Navigation System initialized")
+        rospy.loginfo(f"Configured for pose topic: {self.drone_pose_topic}")
+        rospy.loginfo("Waiting for navigation targets from /aruco_navigation/target")
+        rospy.loginfo("Press Ctrl+C to cancel navigation and shutdown")
+    
+    def signal_handler(self, signum, frame):
+        """Handle Ctrl+C interrupt gracefully"""
+        rospy.loginfo("\nInterrupt received! Cancelling navigation and shutting down...")
+        
+        if self.navigation_active:
+            self.spar_client.cancel_goal()
+            self.navigation_active = False
+            rospy.loginfo("Navigation cancelled")
+        
+        rospy.signal_shutdown("User interrupt")
+        sys.exit(0)
+    
+    def pose_callback(self, msg):
+        """Update current drone position"""
+        self.current_pose = msg
+    
+    def navigation_target_callback(self, msg):
+        """Receive navigation target from storage node and execute navigation"""
+        # Extract marker ID from frame_id
+        marker_key = msg.header.frame_id.replace("aruco_", "") if msg.header.frame_id.startswith("aruco_") else "unknown"
+        
+        rospy.loginfo(f"Received navigation target for marker {marker_key}")
+        rospy.loginfo(f"Target position: ({msg.pose.position.x:.2f}, {msg.pose.position.y:.2f}, {msg.pose.position.z:.2f})")
+        
+        # Start navigation in a separate thread to avoid blocking the callback
+        nav_thread = threading.Thread(target=self.navigate_to_marker, 
+                                     args=(msg.pose.position, marker_key))
+        nav_thread.start()
+    
+    def navigate_to_marker(self, target_position, marker_key):
+        """Navigate to the marker position and land"""
+        with self.navigation_lock:
+            if self.navigation_active:
+                rospy.logwarn("Navigation already in progress! Ignoring new target.")
+                return
+            
+            self.navigation_active = True
+        
+        status_msg = String()
+        
+        try:
+            # Step 1: Navigate to position above marker (compensating for camera offset)
+            rospy.loginfo(f"Step 1: Flying to marker {marker_key} at hover altitude...")
+            status_msg.data = f"Approaching marker {marker_key}"
+            self.pub_status.publish(status_msg)
+            
+            # Compensate for camera offset
+            approach_x = target_position.x - self.camera_offset_x
+            approach_y = target_position.y - self.camera_offset_y
+            
+            if not self.goto_position(approach_x, approach_y, self.hover_altitude):
+                rospy.logwarn("Failed to reach marker position")
+                return
+            
+            rospy.loginfo("Step 2: Reached hover position, preparing to land...")
+            rospy.sleep(2.0)  # Stabilize for 2 seconds
+            
+            # Step 3: Land at current position
+            rospy.loginfo("Step 3: Landing on marker...")
+            status_msg.data = f"Landing on marker {marker_key}"
+            self.pub_status.publish(status_msg)
+            
+            if self.land():
+                rospy.loginfo(f"Successfully landed on marker {marker_key}!")
+                status_msg.data = f"Landed on marker {marker_key}"
+                self.pub_status.publish(status_msg)
+            else:
+                rospy.logwarn("Landing failed")
+                status_msg.data = "Landing failed"
+                self.pub_status.publish(status_msg)
+                
+        except Exception as e:
+            rospy.logerr(f"Navigation error: {e}")
+            status_msg.data = f"Navigation error: {e}"
+            self.pub_status.publish(status_msg)
+        finally:
+            with self.navigation_lock:
+                self.navigation_active = False
+    
+    def goto_position(self, x, y, z, yaw=0.0):
+        """Send goto command to drone"""
+        goal = FlightMotionGoal()
+        goal.motion = FlightMotionGoal.MOTION_GOTO
+        goal.position.x = x
+        goal.position.y = y
+        goal.position.z = z
+        goal.yaw = yaw
+        goal.velocity_horizontal = self.approach_speed
+        goal.velocity_vertical = self.approach_speed
+        goal.yawrate = 0.5  # Adjusted to reasonable yawrate
+        goal.wait_for_convergence = True
+        goal.position_radius = self.position_accuracy
+        goal.yaw_range = self.yaw_accuracy
+        
+        rospy.loginfo(f"Going to position: ({x:.2f}, {y:.2f}, {z:.2f})")
+        
+        self.spar_client.send_goal(goal)
+        
+        # Wait for result with ability to be interrupted
+        while not rospy.is_shutdown():
+            if self.spar_client.wait_for_result(rospy.Duration(0.5)):
+                break
+            # Check if we should cancel
+            if not self.navigation_active:
+                self.spar_client.cancel_goal()
+                return False
+        
+        result = self.spar_client.get_state()
+        return result == GoalStatus.SUCCEEDED
+    
+    def land(self):
+        """Execute landing sequence"""
+        goal = FlightMotionGoal()
+        goal.motion = FlightMotionGoal.MOTION_LAND
+        goal.velocity_vertical = self.landing_speed
+        
+        rospy.loginfo(f"Landing at speed {self.landing_speed} m/s...")
+        
+        self.spar_client.send_goal(goal)
+        
+        # Wait for result with ability to be interrupted
+        while not rospy.is_shutdown():
+            if self.spar_client.wait_for_result(rospy.Duration(0.5)):
+                break
+            # Check if we should cancel
+            if not self.navigation_active:
+                self.spar_client.cancel_goal()
+                return False
+        
+        result = self.spar_client.get_state()
+        return result == GoalStatus.SUCCEEDED
+    
+    def shutdown(self):
+        """Clean shutdown"""
+        rospy.loginfo("Shutting down ArUco Navigation...")
+        if self.navigation_active:
+            self.spar_client.cancel_goal()
+            self.navigation_active = False
+
+def main():
+    try:
+        node = GoToArUco()
+        rospy.spin()
+    except rospy.ROSInterruptException:
+        pass
+    except KeyboardInterrupt:
+        rospy.loginfo("Keyboard interrupt received")
+    finally:
+        if 'node' in locals():
+            node.shutdown()
+        rospy.loginfo("ArUco Navigation shutdown complete")
+
+if __name__ == '__main__':
+    main()
